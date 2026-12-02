@@ -470,30 +470,14 @@ impl<'a> Context<'a> {
                         if let Some(description) = response_obj.get("description") {
                             error.insert("description".into(), description.clone());
                         }
-                        if let (Some(domain), Some(code)) = (
-                            schema_object
-                                .get("x-domain-error-domain")
-                                .and_then(Value::as_str),
-                            schema_object
-                                .pointer("/properties/code/enum/0")
-                                .filter(|value| value.is_number() || value.is_string()),
-                        ) {
-                            if schema_object
-                                .pointer("/properties/code/enum")
-                                .and_then(Value::as_array)
-                                .is_some_and(|values| values.len() == 1)
-                            {
-                                let mut domain_error = Map::new();
-                                domain_error.insert("domain".into(), Value::String(domain.into()));
-                                domain_error.insert("code".into(), code.clone());
-                                if let Some(name) = schema_object
-                                    .get("x-domain-error-name")
-                                    .and_then(Value::as_str)
-                                {
-                                    domain_error.insert("name".into(), Value::String(name.into()));
-                                }
-                                error.insert("domainError".into(), Value::Object(domain_error));
-                            }
+                        let mut domain_errors = Vec::new();
+                        let mut seen = HashSet::default();
+                        self.collect_domain_errors(schema, &mut seen, &mut domain_errors);
+                        if domain_errors.len() == 1 {
+                            error.insert("domainError".into(), domain_errors[0].clone());
+                        }
+                        if !domain_errors.is_empty() {
+                            error.insert("domainErrors".into(), Value::Array(domain_errors));
                         }
                         endpoint
                             .get_mut("errors")
@@ -939,6 +923,61 @@ impl<'a> Context<'a> {
         let reference = value.get("$ref")?.as_str()?;
         reference.strip_prefix('#')?;
         self.resolver.resolve_ref(reference)
+    }
+
+    fn collect_domain_errors<'b>(
+        &'b self,
+        schema: &'b Value,
+        seen: &mut HashSet<usize>,
+        out: &mut Vec<Value>,
+    ) {
+        let mut current = schema;
+        while current.get("$ref").and_then(Value::as_str).is_some() {
+            let ptr = current as *const Value as usize;
+            if !seen.insert(ptr) {
+                return;
+            }
+            let Some(resolved) = self.resolve(current) else {
+                return;
+            };
+            current = resolved;
+        }
+        let ptr = current as *const Value as usize;
+        if !seen.insert(ptr) {
+            return;
+        }
+        if let (Some(domain), Some(code)) = (
+            current
+                .get("x-domain-error-domain")
+                .and_then(Value::as_str),
+            current
+                .pointer("/properties/code/enum/0")
+                .filter(|value| value.is_number() || value.is_string()),
+        ) {
+            if current
+                .pointer("/properties/code/enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.len() == 1)
+            {
+                let mut domain_error = Map::new();
+                domain_error.insert("domain".into(), Value::String(domain.into()));
+                domain_error.insert("code".into(), code.clone());
+                if let Some(name) = current
+                    .get("x-domain-error-name")
+                    .and_then(Value::as_str)
+                {
+                    domain_error.insert("name".into(), Value::String(name.into()));
+                }
+                out.push(Value::Object(domain_error));
+            }
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(parts) = current.get(key).and_then(Value::as_array) {
+                for part in parts {
+                    self.collect_domain_errors(part, seen, out);
+                }
+            }
+        }
     }
 
     /// The zod schema an endpoint uses, as `resolveZodSchemaName` resolves it: a `$ref` to a simple

@@ -31,16 +31,18 @@ export function generateDomainErrors({
   for (const { endpoints } of data.values()) {
     for (const endpoint of endpoints) {
       for (const error of endpoint.errors) {
-        if (!error.domainError) continue;
-        const { domain, code } = error.domainError;
+        const domainErrors = error.domainErrors ?? (error.domainError ? [error.domainError] : []);
+        for (const domainError of domainErrors) {
+          const { domain, code } = domainError;
 
-        if (!byDomain.has(domain)) {
-          byDomain.set(domain, new Map());
-        }
+          if (!byDomain.has(domain)) {
+            byDomain.set(domain, new Map());
+          }
 
-        const domainMap = byDomain.get(domain)!;
-        if (!domainMap.has(code)) {
-          domainMap.set(code, { code, name: error.domainError.name, description: error.description });
+          const domainMap = byDomain.get(domain)!;
+          if (!domainMap.has(code)) {
+            domainMap.set(code, { code, name: domainError.name, description: error.description });
+          }
         }
       }
     }

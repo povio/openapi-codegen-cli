@@ -175,4 +175,48 @@ describe("generateDomainErrors", () => {
 
     expect(result).toContain("export const PushNotificationDomainErrors = {");
   });
+
+  it("emits multiple domain errors from a single EndpointError.domainErrors array and deduplicates", () => {
+    const data = makeData([
+      [
+        {
+          errors: [
+            {
+              status: 409,
+              zodSchema: "z.void()",
+              description: "Conflict",
+              domainErrors: [
+                { domain: "claims", code: "CLAIMS_ALREADY_OPEN", name: "ClaimsAlreadyOpen" },
+                { domain: "claims", code: 4091 },
+                { domain: "claims", code: "CLAIMS_ALREADY_OPEN", name: "ClaimsAlreadyOpen" },
+                { domain: "invitations", code: "INVITATION_EXPIRED" },
+              ],
+            },
+          ],
+        },
+      ],
+    ]);
+    const result = generateDomainErrors({ resolver: stubResolver, data })!;
+
+    expect(result).toBe(
+      [
+        "export const ClaimsDomainErrors = {",
+        "  /** Conflict */",
+        "  ERROR_4091: 4091,",
+        "  /** Conflict */",
+        '  ClaimsAlreadyOpen: "CLAIMS_ALREADY_OPEN",',
+        "} as const;",
+        "",
+        "export type ClaimsDomainErrorCode = (typeof ClaimsDomainErrors)[keyof typeof ClaimsDomainErrors];",
+        "",
+        "export const InvitationsDomainErrors = {",
+        "  /** Conflict */",
+        '  INVITATION_EXPIRED: "INVITATION_EXPIRED",',
+        "} as const;",
+        "",
+        "export type InvitationsDomainErrorCode = (typeof InvitationsDomainErrors)[keyof typeof InvitationsDomainErrors];",
+        "",
+      ].join("\n"),
+    );
+  });
 });

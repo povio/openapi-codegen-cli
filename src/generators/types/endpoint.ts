@@ -23,6 +23,7 @@ export interface EndpointError {
   description?: string;
   zodSchema: string;
   domainError?: DomainErrorInfo;
+  domainErrors?: DomainErrorInfo[];
 }
 
 export interface AclConditionsPropertyType {

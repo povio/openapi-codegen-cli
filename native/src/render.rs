@@ -3247,38 +3247,41 @@ fn render_domain_errors(endpoints: &[Value], options: &GenerateOptions) -> Optio
             .into_iter()
             .flatten()
         {
-            let Some(domain_error) = error.get("domainError") else {
-                continue;
+            let domain_errors: Vec<&Value> = match error.get("domainErrors").and_then(Value::as_array) {
+                Some(list) => list.iter().collect(),
+                None => error.get("domainError").into_iter().collect(),
             };
-            let Some(domain) = domain_error.get("domain").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(code) = domain_error.get("code") else {
-                continue;
-            };
-            let key = domain_error
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    code.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("ERROR_{}", code))
-                });
-            if !valid_property_name(&key) {
-                return None;
-            }
-            let entries = domains.entry(domain.to_string()).or_default();
-            if !entries.iter().any(|(existing, _, _)| existing == code) {
-                entries.push((
-                    code.clone(),
-                    key,
-                    error
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                ));
+            for domain_error in domain_errors {
+                let Some(domain) = domain_error.get("domain").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(code) = domain_error.get("code") else {
+                    continue;
+                };
+                let key = domain_error
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        code.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("ERROR_{}", code))
+                    });
+                if !valid_property_name(&key) {
+                    return None;
+                }
+                let entries = domains.entry(domain.to_string()).or_default();
+                if !entries.iter().any(|(existing, _, _)| existing == code) {
+                    entries.push((
+                        code.clone(),
+                        key,
+                        error
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                    ));
+                }
             }
         }
     }
@@ -3291,7 +3294,7 @@ fn render_domain_errors(endpoints: &[Value], options: &GenerateOptions) -> Optio
     for (domain, mut entries) in domains {
         entries.sort_by(|left, right| match (left.0.as_f64(), right.0.as_f64()) {
             (Some(left), Some(right)) => left.total_cmp(&right),
-            _ => value_text(&left.0).cmp(&value_text(&right.0)),
+            _ => code_sort_key(&left.0).cmp(&code_sort_key(&right.0)),
         });
         let name = domain.split(['-', '_']).map(capitalize).collect::<String>();
         let body = entries
@@ -3311,6 +3314,13 @@ fn render_domain_errors(endpoints: &[Value], options: &GenerateOptions) -> Optio
         blocks.push(format!("export type {name}DomainErrorCode = (typeof {name}DomainErrors)[keyof typeof {name}DomainErrors];"));
     }
     Some(format!("{}\n", blocks.join("\n\n")))
+}
+
+fn code_sort_key(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string())
 }
 
 fn value_text(value: &Value) -> String {

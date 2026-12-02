@@ -7,7 +7,7 @@ import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
 import { getZodChain } from "@/generators/core/zod/getZodChain";
 import { getZodSchema } from "@/generators/core/zod/getZodSchema";
 import { resolveZodSchemaName } from "@/generators/core/zod/resolveZodSchemaName";
-import { Endpoint, EndpointParameter } from "@/generators/types/endpoint";
+import { DomainErrorInfo, Endpoint, EndpointParameter } from "@/generators/types/endpoint";
 import { invalidVariableNameCharactersToCamel } from "@/generators/utils/js.utils";
 import { isReferenceObject } from "@/generators/utils/openapi-schema.utils";
 import { isErrorStatus, isMainResponseStatus, replaceHyphenatedPath } from "@/generators/utils/openapi.utils";
@@ -152,31 +152,14 @@ export function getEndpointsFromOpenAPIDoc(resolver: SchemaResolver, profiler = 
           endpoint.responseObject = responseObj;
           endpoint.responseDescription = responseObj?.description;
         } else if (statusCode !== "default" && !Number.isNaN(status) && isErrorStatus(status)) {
-          const rawSchema = schemaObject as Record<string, unknown>;
-          const domainStr = rawSchema["x-domain-error-domain"];
-          const domainName = rawSchema["x-domain-error-name"];
-          const codeEnum = (rawSchema?.properties as Record<string, unknown> | undefined)?.code;
-          const codeEnumArr = (codeEnum as Record<string, unknown> | undefined)?.enum;
-          const domainCode =
-            Array.isArray(codeEnumArr) &&
-            codeEnumArr.length === 1 &&
-            (typeof codeEnumArr[0] === "number" || typeof codeEnumArr[0] === "string")
-              ? (codeEnumArr[0] as number | string)
-              : undefined;
+          const domainErrors = collectDomainErrors(schema, resolver);
 
           endpoint.errors.push({
             zodSchema: responseZodSchema,
             status,
             description: responseObj?.description,
-            ...(typeof domainStr === "string" && domainCode !== undefined
-              ? {
-                  domainError: {
-                    domain: domainStr,
-                    code: domainCode,
-                    ...(typeof domainName === "string" ? { name: domainName } : {}),
-                  },
-                }
-              : {}),
+            ...(domainErrors.length === 1 ? { domainError: domainErrors[0] } : {}),
+            ...(domainErrors.length > 0 ? { domainErrors } : {}),
           });
         }
       } else {
@@ -227,6 +210,61 @@ export function getEndpointsFromOpenAPIDoc(resolver: SchemaResolver, profiler = 
   }
 
   return endpoints;
+}
+
+function collectDomainErrors(
+  schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined,
+  resolver: SchemaResolver,
+  seen = new Set<unknown>(),
+  result: DomainErrorInfo[] = [],
+): DomainErrorInfo[] {
+  let current: unknown = schema;
+  while (current && typeof current === "object" && isReferenceObject(current as OpenAPIV3.ReferenceObject)) {
+    const ref = (current as OpenAPIV3.ReferenceObject).$ref;
+    if (seen.has(ref)) {
+      return result;
+    }
+    seen.add(ref);
+    current = resolver.resolveObject(current as OpenAPIV3.ReferenceObject);
+  }
+
+  if (!current || typeof current !== "object" || seen.has(current)) {
+    return result;
+  }
+  seen.add(current);
+
+  const rawSchema = current as Record<string, unknown>;
+  const domainStr = rawSchema["x-domain-error-domain"];
+  const domainName = rawSchema["x-domain-error-name"];
+  const codeEnum = (rawSchema.properties as Record<string, unknown> | undefined)?.code;
+  const codeEnumArr = (codeEnum as Record<string, unknown> | undefined)?.enum;
+  const domainCode =
+    Array.isArray(codeEnumArr) &&
+    codeEnumArr.length === 1 &&
+    (typeof codeEnumArr[0] === "number" || typeof codeEnumArr[0] === "string")
+      ? (codeEnumArr[0] as number | string)
+      : undefined;
+
+  if (typeof domainStr === "string" && domainCode !== undefined) {
+    result.push({
+      domain: domainStr,
+      code: domainCode,
+      ...(typeof domainName === "string" ? { name: domainName } : {}),
+    });
+  }
+
+  const anyOf = Array.isArray(rawSchema.anyOf)
+    ? (rawSchema.anyOf as Array<OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject>)
+    : [];
+  const oneOf = Array.isArray(rawSchema.oneOf)
+    ? (rawSchema.oneOf as Array<OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject>)
+    : [];
+
+  for (const part of [...anyOf, ...oneOf]) {
+    collectDomainErrors(part, resolver, seen, result);
+  }
+
+  return result;
 }
 
 function getMissingPathParameters(path: string, parameters: EndpointParameter[]): EndpointParameter[] {
