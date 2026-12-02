@@ -32,6 +32,8 @@ export interface AclConditionsPropertyType {
   zodSchemaName?: string;
   required?: boolean;
   info?: string;
+  paramName?: string;
+  nestedPath?: string[];
 }
 
 export type EndpointAclInfo = OperationAclInfo & {

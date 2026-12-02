@@ -138,6 +138,16 @@ export const getAppAbilitiesType = ({ resolver, data }: Omit<GenerateTypeParams,
   return { appAbilitiesType, modelsImports, hasAdditionalAbilityImports };
 };
 
+const VALID_PROP_IDENTIFIER = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+
+function formatNestedAccess(root: string, nestedPath: string[]): string {
+  return nestedPath.reduce(
+    (expr, segment) =>
+      VALID_PROP_IDENTIFIER.test(segment) ? `${expr}?.${segment}` : `${expr}?.[${JSON.stringify(segment)}]`,
+    root,
+  );
+}
+
 /** Renders a `checkAcl(...)` call, passing the ability's conditions object only when the
  * ability function actually expects one (i.e. the endpoint declares matching conditions). */
 export function renderAclCheckCall(
@@ -146,17 +156,21 @@ export function renderAclCheckCall(
   replacements?: Record<string, string>,
   indent = "",
 ) {
-  const checkParams = getAbilityConditionsTypes(endpoint)?.map((condition) =>
-    invalidVariableNameCharactersToCamel(condition.name),
-  );
+  const conditions = getAbilityConditionsTypes(endpoint) ?? [];
   const paramNames = new Set(endpoint.parameters.map((param) => invalidVariableNameCharactersToCamel(param.name)));
-  const hasAllCheckParams = checkParams?.every((param) => paramNames.has(param));
+  const hasAllCheckParams = conditions.every((condition) => {
+    const rootParam = condition.paramName ?? invalidVariableNameCharactersToCamel(condition.name);
+    return paramNames.has(rootParam);
+  });
   const args =
     hasAbilityConditions(endpoint) && hasAllCheckParams
-      ? `{ ${(checkParams ?? [])
-          .map((param) => {
-            const resolvedParam = replacements?.[param] ?? param;
-            return resolvedParam === param ? param : `${param}: ${resolvedParam}`;
+      ? `{ ${conditions
+          .map((condition) => {
+            const key = invalidVariableNameCharactersToCamel(condition.name);
+            const rootParam = condition.paramName ?? key;
+            const resolvedRoot = replacements?.[rootParam] ?? rootParam;
+            const expr = formatNestedAccess(resolvedRoot, condition.nestedPath ?? []);
+            return expr === key ? key : `${key}: ${expr}`;
           })
           .join(", ")} } `
       : "";

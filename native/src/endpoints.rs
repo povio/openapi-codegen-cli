@@ -549,6 +549,26 @@ impl<'a> Context<'a> {
         )
     }
 
+    fn find_property_schema<'b>(&'b self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)> {
+        let resolved = self.resolve(schema).unwrap_or(schema);
+        let object = resolved.as_object()?;
+        if let Some(property) = object.get("properties").and_then(|props| props.get(key)) {
+            let is_required = object
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(key)));
+            return Some((property, is_required));
+        }
+        if let Some(all_of) = object.get("allOf").and_then(Value::as_array) {
+            for part in all_of {
+                if let Some(found) = self.find_property_schema(part, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     fn acl_condition(
         &self,
         name: &str,
@@ -559,6 +579,7 @@ impl<'a> Context<'a> {
             .first()?
             .pointer(&format!("/conditions/{name}"))?
             .as_str()?;
+        let is_explicit_body = condition_path.starts_with("$body.");
         let stripped = condition_path
             .strip_prefix('$')
             .and_then(|path| path.split_once('.').map(|(_, rest)| rest))
@@ -568,10 +589,17 @@ impl<'a> Context<'a> {
         let mut schema: Option<&Value> = None;
         let mut required = None;
         let mut info = None;
+        let mut param_name: Option<String> = None;
+        let mut nested_path: Vec<String> = Vec::new();
         let mut index = 0;
-        if let Some(parameter) = parameters.iter().find(|parameter| {
-            parameter.get("name").and_then(Value::as_str) == segments.first().copied()
-        }) {
+        let matched_param = if is_explicit_body {
+            None
+        } else {
+            parameters.iter().find(|parameter| {
+                parameter.get("name").and_then(Value::as_str) == segments.first().copied()
+            })
+        };
+        if let Some(parameter) = matched_param {
             let parameter_object = parameter.get("parameterObject");
             required = parameter_object
                 .and_then(|object| object.get("required"))
@@ -591,13 +619,17 @@ impl<'a> Context<'a> {
                         .collect::<String>()
                 })
                 .unwrap_or_default();
-            info = Some(format!(
-                "{} {decapitalized} parameter",
-                parameter
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            ));
+            let raw_param_name = parameter
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            info = Some(format!("{raw_param_name} {decapitalized} parameter"));
+            param_name = Some(crate::render::variable_name(raw_param_name));
+            nested_path = segments
+                .iter()
+                .skip(index + 1)
+                .map(|seg| (*seg).to_string())
+                .collect();
             index += 1;
         } else if let Some(body) = parameters
             .iter()
@@ -622,24 +654,21 @@ impl<'a> Context<'a> {
             {
                 index += 1;
             }
+            if let Some(raw_body_name) = body.get("name").and_then(Value::as_str) {
+                param_name = Some(crate::render::variable_name(raw_body_name));
+                nested_path = segments
+                    .iter()
+                    .skip(index)
+                    .map(|seg| (*seg).to_string())
+                    .collect();
+            }
         }
         while let Some(current) = schema {
             if index >= segments.len() {
                 break;
             }
-            let resolved = self.resolve(current).unwrap_or(current);
-            let object = resolved.as_object()?;
-            let property = object.get("properties")?.get(segments[index])?;
-            required = Some(
-                object
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|item| item.as_str() == Some(segments[index]))
-                    }),
-            );
+            let (property, is_req) = self.find_property_schema(current, segments[index])?;
+            required = Some(required.unwrap_or(false) && is_req);
             schema = Some(property);
             index += 1;
         }
@@ -662,6 +691,15 @@ impl<'a> Context<'a> {
         }
         if let Some(info) = info {
             result.insert("info".into(), Value::String(info));
+        }
+        if let Some(param_name) = param_name {
+            if !nested_path.is_empty() || param_name != crate::render::variable_name(name) {
+                result.insert("paramName".into(), Value::String(param_name));
+                result.insert(
+                    "nestedPath".into(),
+                    Value::Array(nested_path.into_iter().map(Value::String).collect()),
+                );
+            }
         }
         Some(Value::Object(result))
     }

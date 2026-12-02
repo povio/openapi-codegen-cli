@@ -2889,7 +2889,7 @@ fn snake_to_camel(value: &str) -> String {
     output
 }
 
-fn variable_name(value: &str) -> String {
+pub(crate) fn variable_name(value: &str) -> String {
     let mut output = String::new();
     let mut uppercase = false;
     for character in value.chars() {
@@ -4797,6 +4797,20 @@ fn render_query_hook_native(
     lines.push("};".into());
 }
 
+fn format_nested_access(root: &str, nested_path: &[&str]) -> String {
+    let mut expr = root.to_string();
+    for segment in nested_path {
+        if valid_property_name(segment) {
+            expr.push_str("?.");
+            expr.push_str(segment);
+        } else {
+            let quoted = serde_json::to_string(segment).unwrap_or_else(|_| format!("\"{segment}\""));
+            expr.push_str(&format!("?.[{quoted}]"));
+        }
+    }
+    expr
+}
+
 fn acl_args(endpoint: &Value) -> String {
     let Some(conditions) = endpoint
         .pointer("/acl/0/conditionsTypes")
@@ -4807,12 +4821,13 @@ fn acl_args(endpoint: &Value) -> String {
     if conditions.is_empty() {
         return String::new();
     }
-    let mut names: Vec<String> = conditions
-        .iter()
-        .filter_map(|condition| condition.get("name").and_then(Value::as_str))
-        .map(variable_name)
-        .collect();
-    names.sort();
+    let mut sorted: Vec<&Value> = conditions.iter().collect();
+    sorted.sort_by_key(|condition| {
+        condition
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    });
     let params: HashSet<String> = endpoint
         .get("parameters")
         .and_then(Value::as_array)
@@ -4821,11 +4836,35 @@ fn acl_args(endpoint: &Value) -> String {
         .filter_map(|param| param.get("name").and_then(Value::as_str))
         .map(variable_name)
         .collect();
-    if names.iter().all(|name| params.contains(name)) {
-        format!("{{ {} }} ", names.join(", "))
-    } else {
-        String::new()
+    let mut entries = Vec::new();
+    for condition in sorted {
+        let Some(raw_name) = condition.get("name").and_then(Value::as_str) else {
+            return String::new();
+        };
+        let key = variable_name(raw_name);
+        let root_param = condition
+            .get("paramName")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| key.clone());
+        if !params.contains(&root_param) {
+            return String::new();
+        }
+        let nested: Vec<&str> = condition
+            .get("nestedPath")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let expr = format_nested_access(&root_param, &nested);
+        if expr == key {
+            entries.push(key);
+        } else {
+            entries.push(format!("{key}: {expr}"));
+        }
     }
+    format!("{{ {} }} ", entries.join(", "))
 }
 
 fn render_prefetch_native(
