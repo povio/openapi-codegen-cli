@@ -3,6 +3,7 @@ import { OpenAPIV3 } from "openapi-types";
 import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
 import { AclConditionsPropertyType, Endpoint, EndpointAclInfo } from "@/generators/types/endpoint";
 import { OperationAclInfo, OperationObject } from "@/generators/types/openapi";
+import { invalidVariableNameCharactersToCamel } from "@/generators/utils/js.utils";
 import { isReferenceObject } from "@/generators/utils/openapi-schema.utils";
 import { isParamMediaTypeAllowed } from "@/generators/utils/openapi.utils";
 import { isQuery } from "@/generators/utils/query.utils";
@@ -34,6 +35,36 @@ export function getEndpointAcl({
   });
 }
 
+function findPropertySchema(
+  resolver: SchemaResolver,
+  schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject,
+  key: string,
+): { propertySchema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject; isRequired: boolean } | undefined {
+  const resolvedSchema = resolver.resolveObject(schema);
+  if (!resolvedSchema) {
+    return undefined;
+  }
+  const direct = Object.entries(resolvedSchema.properties ?? {}).find(([propKey]) => propKey === key)?.[1] as
+    | OpenAPIV3.ReferenceObject
+    | OpenAPIV3.SchemaObject
+    | undefined;
+  if (direct) {
+    return {
+      propertySchema: direct,
+      isRequired: resolvedSchema.required?.includes(key) ?? false,
+    };
+  }
+  if (Array.isArray(resolvedSchema.allOf)) {
+    for (const part of resolvedSchema.allOf) {
+      const nested = findPropertySchema(resolver, part, key);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return undefined;
+}
+
 function getEndpointAclConditionPropertyType({
   resolver,
   endpoint,
@@ -50,18 +81,25 @@ function getEndpointAclConditionPropertyType({
     return;
   }
 
+  const isExplicitBodyPath = conditionPropertyPath.startsWith("$body.");
   const pathSplits = conditionPropertyPath.replace(/^\$[^.]*\./, "").split(".");
 
   let schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined = undefined;
   let required: boolean | undefined = undefined;
   let info: string | undefined = undefined;
+  let paramName: string | undefined = undefined;
+  let nestedPath: string[] = [];
   let index = 0;
 
-  const parameter = endpoint.parameters.find(({ name }) => name === pathSplits[index]);
+  const parameter = isExplicitBodyPath
+    ? undefined
+    : endpoint.parameters.find(({ name: pName }) => pName === pathSplits[index]);
   if (parameter) {
     required = parameter.parameterObject?.required;
     schema = parameter.parameterObject?.schema;
     info = `${parameter.name} ${decapitalize(parameter.type)} parameter`;
+    paramName = invalidVariableNameCharactersToCamel(parameter.name);
+    nestedPath = pathSplits.slice(index + 1);
     index++;
   } else {
     const bodyParameter = endpoint.parameters.find(({ bodyObject }) => !!bodyObject);
@@ -74,16 +112,17 @@ function getEndpointAclConditionPropertyType({
       if (pathSplits[index]?.startsWith("$")) {
         index++;
       }
+      if (bodyParameter) {
+        paramName = invalidVariableNameCharactersToCamel(bodyParameter.name);
+        nestedPath = pathSplits.slice(index);
+      }
     }
   }
 
   while (schema && index < pathSplits.length) {
-    const resolvedSchema = resolver.resolveObject(schema);
-    const propertySchema = Object.entries(resolvedSchema.properties ?? {}).find(
-      ([key]) => key === pathSplits[index],
-    )?.[1] as OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject;
-    schema = propertySchema;
-    required = resolvedSchema.required?.includes(pathSplits[index]) ?? false;
+    const found = findPropertySchema(resolver, schema, pathSplits[index]);
+    schema = found?.propertySchema;
+    required = Boolean(required) && (found?.isRequired ?? false);
     index++;
   }
 
@@ -97,5 +136,8 @@ function getEndpointAclConditionPropertyType({
     zodSchemaName: isReferenceObject(schema) ? resolver.getZodSchemaNameByRef(schema.$ref) : undefined,
     required,
     info,
+    ...(paramName && (nestedPath.length > 0 || paramName !== invalidVariableNameCharactersToCamel(name))
+      ? { paramName, nestedPath }
+      : {}),
   };
 }
