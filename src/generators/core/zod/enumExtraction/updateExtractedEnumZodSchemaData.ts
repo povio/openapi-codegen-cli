@@ -30,7 +30,10 @@ export function updateExtractedEnumZodSchemaData({
   }
 
   const onSchema = (data: OnSchemaCallbackData<{ nameSegments: string[] }>) => {
-    if (data.type === "reference") {
+    if (
+      data.type === "reference" ||
+      (!isReferenceObject(data.schema) && (data.schema as Record<string, unknown>)?.["x-domain-error-domain"])
+    ) {
       return true;
     }
     const segments = [...(data.data?.nameSegments ?? [])];
