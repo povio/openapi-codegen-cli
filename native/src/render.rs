@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::VecDeque};
+use std::{borrow::Cow, collections::VecDeque, fmt::Write as _};
 
 use crate::json::{Map, Value};
 use indexmap::{IndexMap as BaseIndexMap, IndexSet as BaseIndexSet};
@@ -607,8 +607,8 @@ fn render_common_models(
         namespace_suffix,
         ts_namespaces: options.ts_namespaces,
     };
-    let mut lines = vec!["import { z } from \"zod\";".to_string(), String::new()];
     if options.lazy_schemas && options.ts_namespaces {
+        let lines = vec!["import { z } from \"zod\";".to_string(), String::new()];
         return render_lazy_common_models(
             document,
             schemas,
@@ -623,44 +623,70 @@ fn render_common_models(
             options,
         );
     }
+    let circular_set: HashSet<&str> = circular_schemas.iter().map(String::as_str).collect();
+    let render_chunk = |chunk: &[(&String, &Value)]| -> String {
+        let mut out = String::with_capacity(chunk.len() * 256);
+        for &(name, code) in chunk {
+            write_common_schema(
+                &mut out,
+                document,
+                name,
+                code,
+                schema_refs,
+                generated_objects,
+                enum_objects,
+                &circular_set,
+                suffix,
+                &property_ref_names,
+                options,
+            );
+        }
+        out
+    };
+    let entries: Vec<(&String, &Value)> = schemas.iter().collect();
+    let body_chunks: Vec<String> = if entries.len() < 64 {
+        vec![render_chunk(&entries)]
+    } else {
+        let chunk_size = entries.len().div_ceil(8);
+        entries.par_chunks(chunk_size).map(render_chunk).collect()
+    };
+    let body_len: usize = body_chunks.iter().map(String::len).sum();
+    let mut output = String::with_capacity(body_len + 96);
+    output.push_str("import { z } from \"zod\";\n\n");
     if options.ts_namespaces {
-        lines.push(format!("export namespace {namespace} {{"));
+        let _ = writeln!(output, "export namespace {namespace} {{");
     }
-    let schema_lines = render_schema_items(schemas, |name, code| {
-        render_common_schema_lines(
-            document,
-            name,
-            code,
-            schema_refs,
-            generated_objects,
-            enum_objects,
-            circular_schemas,
-            suffix,
-            &property_ref_names,
-            options,
-        )
-    });
-    lines.extend(schema_lines.into_iter().flatten());
+    for chunk in body_chunks {
+        output.push_str(&chunk);
+    }
     if options.ts_namespaces {
-        lines.push("}".into());
+        output.push_str("}\n");
+    } else {
+        let trimmed_len = output.trim_end().len();
+        output.truncate(trimmed_len);
+        output.push('\n');
     }
-    format!("{}\n", lines.join("\n").trim_end())
+    output
 }
 
-fn render_common_schema_lines(
+#[allow(clippy::too_many_arguments)]
+fn write_common_schema(
+    out: &mut String,
     document: &Value,
     name: &str,
     code: &Value,
     schema_refs: &Map<String, Value>,
     generated_objects: &Map<String, Value>,
     enum_objects: &HashMap<String, Cow<'_, Value>>,
-    circular_schemas: &[String],
+    circular_schemas: &HashSet<&str>,
     suffix: &str,
     property_ref_names: &PropertyRefNames,
     options: &GenerateOptions,
-) -> Option<Vec<String>> {
-    let code = code.as_str()?;
-    let (mut lines, schema_object) = render_schema_docs(
+) {
+    let Some(code) = code.as_str() else {
+        return;
+    };
+    let (doc_lines, schema_object) = render_schema_docs(
         document,
         name,
         code,
@@ -670,41 +696,41 @@ fn render_common_schema_lines(
         property_ref_names,
         options.generate_js_doc,
     );
+    for line in doc_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
     let type_name = remove_suffix(name, suffix);
-    let is_circular = circular_schemas.iter().any(|schema| schema == name);
-    if is_circular {
+    if circular_schemas.contains(name) {
         if let Some(schema) = schema_object {
-            lines.push(format!(
-                "export type {type_name} = {};",
-                render_schema_type(
-                    schema,
-                    &SchemaTypeContext {
-                        document,
-                        suffix,
-                        options,
-                        ref_names: property_ref_names,
-                    }
-                )
-            ));
+            let rendered_type = render_schema_type(
+                schema,
+                &SchemaTypeContext {
+                    document,
+                    suffix,
+                    options,
+                    ref_names: property_ref_names,
+                },
+            );
+            let _ = writeln!(out, "export type {type_name} = {rendered_type};");
         }
         let (type_annotation, schema_code) = circular_schema_declaration(code, &type_name);
-        lines.push(format!(
+        let _ = writeln!(
+            out,
             "export const {name}: {type_annotation} = {schema_code};"
-        ));
+        );
     } else {
-        let schema_code = if options.compile_schemas {
-            format!("z.compile({code})")
+        if options.compile_schemas {
+            let _ = writeln!(out, "export const {name} = z.compile({code});");
         } else {
-            code.to_string()
-        };
-        lines.push(format!("export const {name} = {schema_code};"));
-        lines.push(format!("export type {type_name} = z.infer<typeof {name}>;"));
+            let _ = writeln!(out, "export const {name} = {code};");
+        }
+        let _ = writeln!(out, "export type {type_name} = z.infer<typeof {name}>;");
     }
     if code.starts_with("z.enum(") {
-        lines.push(format!("export const {type_name} = {name}.enum;"));
+        let _ = writeln!(out, "export const {type_name} = {name}.enum;");
     }
-    lines.push(String::new());
-    Some(lines)
+    out.push('\n');
 }
 
 /// Renders the JSDoc block for a schema and returns the schema object it was derived from.
@@ -1283,7 +1309,7 @@ fn render_schema_type(schema: &Value, context: &SchemaTypeContext) -> String {
             .map(|schema_type| {
                 let mut variant = schema.as_object().cloned().unwrap_or_default();
                 variant.insert("type".into(), schema_type.clone());
-                render_schema_type(&Value::Object(variant), context)
+                render_schema_type(&Value::Object(Box::new(variant)), context)
             })
             .collect::<Vec<_>>();
         if parts.len() < types.len() {
@@ -1616,7 +1642,7 @@ fn collect_enum_objects<'a>(value: &'a Value, enums: &mut HashMap<String, Cow<'a
                     }
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
                         if let Some(target) = entry.get_mut().to_mut().as_object_mut() {
-                            for (key, value) in object {
+                            for (key, value) in object.iter() {
                                 target.insert(key.clone(), value.clone());
                             }
                         }
@@ -2501,7 +2527,7 @@ fn render_inline_endpoints(
     model_namespace: &str,
 ) {
     for endpoint in endpoints {
-        let method = endpoint.method.as_str();
+        let method = endpoint.method.as_ref();
         let params = function_params(endpoint, options, model_namespace);
         let rendered_params = render_param_list(&params);
         let request_config = options.axios_request_config || method == "get";
@@ -2565,7 +2591,7 @@ fn render_endpoint(
     options: &GenerateOptions,
     model_namespace: &str,
 ) {
-    let method = endpoint.method.as_str();
+    let method = endpoint.method.as_ref();
     let params = function_params(endpoint, options, model_namespace);
     let rendered_params = params
         .iter()
@@ -2765,7 +2791,7 @@ fn endpoint_config(
         .iter()
         .filter(|param| param.kind == ParameterKind::Header)
         .collect();
-    let request_format = endpoint.request_format.as_str();
+    let request_format = endpoint.request_format.as_ref();
     let response_format = endpoint.response_format.as_deref();
     let blob = endpoint.response == "z.instanceof(Blob)";
     let download = endpoint.media_download;
@@ -3440,7 +3466,7 @@ fn render_ability(
     let mut conditions: Vec<&AclCondition> = endpoint.acl_conditions().collect();
     conditions.sort_by(|left, right| left.name.cmp(&right.name));
     let has_conditions = !conditions.is_empty();
-    let method = endpoint.method.as_str();
+    let method = endpoint.method.as_ref();
     let query_name = format!("use{cap}");
     let ability_query = if method == "get" {
         if endpoint.media_download

@@ -124,7 +124,7 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                 for entry in &entries {
                     map.insert(key(&entry.key)?, next()?);
                 }
-                Value::Object(map)
+                Value::Object(Box::new(map))
             }
             Plan::Components(sections) => {
                 let mut components = Map::with_capacity(sections.len());
@@ -135,19 +135,19 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                             for entry in &entries {
                                 map.insert(key(&entry.key)?, next()?);
                             }
-                            Value::Object(map)
+                            Value::Object(Box::new(map))
                         }
                         None => next()?,
                     };
                     components.insert(key(&section_key)?, section);
                 }
-                Value::Object(components)
+                Value::Object(Box::new(components))
             }
         };
         // Like serde_json, a repeated key keeps its first position and takes the last value.
         document.insert(key(&entry.key)?, value);
     }
-    Some(Value::Object(document))
+    Some(Value::Object(Box::new(document)))
 }
 
 /// A `components` section: its raw key, its entries when it is an object, and its whole value.

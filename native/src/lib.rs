@@ -806,7 +806,7 @@ fn compile_data_with_options(
     }
     rendered_tags.insert(options.default_tag.clone());
     let rendered_tags = rendered_tags.into_iter().collect::<Vec<_>>();
-    let compact = || Value::Object(crate::json::Map::new());
+    let compact = || Value::Object(Box::new(crate::json::Map::new()));
     let mut data = crate::json::Map::new();
     data.insert(
         "validationErrors".into(),
@@ -831,7 +831,7 @@ fn compile_data_with_options(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(ordered_schemas)
+            Value::Object(Box::new(ordered_schemas))
         },
     );
     data.insert(
@@ -839,7 +839,7 @@ fn compile_data_with_options(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(schema_owners)
+            Value::Object(Box::new(schema_owners))
         },
     );
     data.insert(
@@ -855,7 +855,7 @@ fn compile_data_with_options(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(schema_refs)
+            Value::Object(Box::new(schema_refs))
         },
     );
     data.insert(
@@ -880,7 +880,7 @@ fn compile_data_with_options(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(generated_objects)
+            Value::Object(Box::new(generated_objects))
         },
     );
     data.insert(
@@ -888,7 +888,7 @@ fn compile_data_with_options(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(generated_dependencies)
+            Value::Object(Box::new(generated_dependencies))
         },
     );
     data.insert(
@@ -899,14 +899,14 @@ fn compile_data_with_options(
             crate::json::to_value(&resolver.ordered_dependencies).unwrap()
         },
     );
-    data.insert("renderedModels".into(), Value::Object(rendered_models));
+    data.insert("renderedModels".into(), Value::Object(Box::new(rendered_models)));
     data.insert(
         "renderedEndpoints".into(),
-        Value::Object(rendered_endpoints),
+        Value::Object(Box::new(rendered_endpoints)),
     );
-    data.insert("renderedQueries".into(), Value::Object(rendered_queries));
-    data.insert("renderedAcl".into(), Value::Object(rendered_acl));
-    data.insert("renderedShared".into(), Value::Object(rendered_shared));
+    data.insert("renderedQueries".into(), Value::Object(Box::new(rendered_queries)));
+    data.insert("renderedAcl".into(), Value::Object(Box::new(rendered_acl)));
+    data.insert("renderedShared".into(), Value::Object(Box::new(rendered_shared)));
     data.insert("renderedComplete".into(), Value::Bool(rendered_complete));
     data.insert(
         "renderedTags".into(),
@@ -924,7 +924,7 @@ fn compile_data_with_options(
         document
     };
     data.insert("document".into(), document);
-    let data = Value::Object(data);
+    let data = Value::Object(Box::new(data));
     if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
         let finished = started.elapsed();
         eprintln!(

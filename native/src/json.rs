@@ -138,7 +138,7 @@ pub enum Value {
     Number(Number),
     String(String),
     Array(Vec<Value>),
-    Object(Map<String, Value>),
+    Object(Box<Map<String, Value>>),
 }
 
 static NULL: Value = Value::Null;
@@ -369,7 +369,7 @@ impl IndexMut<&str> for Value {
     /// Like `serde_json`, indexing `null` with a key turns it into an object and inserts `null`.
     fn index_mut(&mut self, key: &str) -> &mut Value {
         if self.is_null() {
-            *self = Value::Object(Map::new());
+            *self = Value::Object(Box::new(Map::new()));
         }
         match self {
             Value::Object(map) => map.entry(key.to_string()).or_insert(Value::Null),
@@ -451,7 +451,7 @@ impl<V: Serialize> Serialize for Map<String, V> {
 impl<'de> Deserialize<'de> for Map<String, Value> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match Value::deserialize(deserializer)? {
-            Value::Object(map) => Ok(map),
+            Value::Object(map) => Ok(*map),
             _ => Err(serde::de::Error::custom("expected a JSON object")),
         }
     }
@@ -537,7 +537,7 @@ impl<'de> Deserialize<'de> for Value {
                 while let Some((MapKey(key), value)) = access.next_entry::<MapKey, Value>()? {
                     map.insert(key, value);
                 }
-                Ok(Value::Object(map))
+                Ok(Value::Object(Box::new(map)))
             }
         }
         deserializer.deserialize_any(ValueVisitor)
@@ -554,11 +554,11 @@ impl From<serde_json::Value> for Value {
             serde_json::Value::Array(list) => {
                 Value::Array(list.into_iter().map(Value::from).collect())
             }
-            serde_json::Value::Object(map) => Value::Object(
+            serde_json::Value::Object(map) => Value::Object(Box::new(
                 map.into_iter()
                     .map(|(key, value)| (key, Value::from(value)))
                     .collect(),
-            ),
+            )),
         }
     }
 }
@@ -574,7 +574,8 @@ impl From<Value> for serde_json::Value {
                 serde_json::Value::Array(list.into_iter().map(serde_json::Value::from).collect())
             }
             Value::Object(map) => serde_json::Value::Object(
-                map.into_iter()
+                (*map)
+                    .into_iter()
                     .map(|(key, value)| (key, serde_json::Value::from(value)))
                     .collect(),
             ),
@@ -620,7 +621,7 @@ impl From<Vec<Value>> for Value {
 
 impl From<Map<String, Value>> for Value {
     fn from(map: Map<String, Value>) -> Self {
-        Value::Object(map)
+        Value::Object(Box::new(map))
     }
 }
 
@@ -773,7 +774,7 @@ impl napi::bindgen_prelude::ToNapiValue for Value {
                 if status != sys::Status::napi_ok {
                     return Err(Error::from_status(Status::from(status)));
                 }
-                for (key, val) in map {
+                for (key, val) in *map {
                     let napi_key = unsafe { String::to_napi_value(env, key)? };
                     let napi_val = unsafe { Self::to_napi_value(env, val)? };
                     let status = unsafe { sys::napi_set_property(env, out, napi_key, napi_val) };

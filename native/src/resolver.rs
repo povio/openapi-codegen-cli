@@ -225,7 +225,7 @@ fn collect_ordered_dependencies(
         if extract_enums {
             let mut inline_values = HashSet::default();
             if let Some(object) = schema.as_object() {
-                for (key, value) in object {
+                for (key, value) in object.iter() {
                     if !crate::zod::is_stray_array_keyword(object, key) {
                         collect_inline_enum_values(value, &mut inline_values);
                     }
@@ -273,7 +273,7 @@ fn collect_inline_enum_values(value: &Value, values: &mut HashSet<String>) {
             if let Some(code) = crate::zod::enum_code(value) {
                 values.insert(code);
             }
-            for (key, value) in object {
+            for (key, value) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_inline_enum_values(value, values);
                 }
@@ -459,7 +459,7 @@ fn collect_duplicate_enum_tags(
                     }
                 }
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_duplicate_enum_tags(child, enum_ref_by_code, tags, additions);
                 }
@@ -785,7 +785,7 @@ fn collect_operation_schema_refs(
                 }
                 return;
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_operation_schema_refs(document, child, refs, visited_components);
                 }

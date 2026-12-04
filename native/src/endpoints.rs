@@ -17,7 +17,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Endpoint<'a> {
-    pub method: String,
+    pub method: Cow<'static, str>,
     pub path: String,
     pub operation_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,7 +28,7 @@ pub struct Endpoint<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     #[serde(default = "default_request_format")]
-    pub request_format: String,
+    pub request_format: Cow<'static, str>,
     #[serde(default)]
     pub parameters: Vec<EndpointParameter<'a>>,
     #[serde(default = "default_response")]
@@ -166,8 +166,8 @@ fn invalid_variable_name_characters_to_camel(value: &str) -> String {
     output
 }
 
-fn default_request_format() -> String {
-    "application/json".into()
+fn default_request_format() -> Cow<'static, str> {
+    Cow::Borrowed("application/json")
 }
 
 fn default_response() -> String {
@@ -702,7 +702,7 @@ impl<'a> Context<'a> {
         };
         let media_flag = |key: &str| operation.get(key).and_then(Value::as_bool).unwrap_or(false);
         let mut endpoint = Endpoint {
-            method: indexed.method.into(),
+            method: Cow::Borrowed(indexed.method),
             path: replace_path(indexed.path),
             operation_name: indexed.name.clone(),
             description: optional_string("description"),
@@ -733,7 +733,11 @@ impl<'a> Context<'a> {
                 self.body_parameter(request_body, indexed, unique_name, effects)?
             {
                 endpoint.parameters.push(parameter);
-                endpoint.request_format = format;
+                endpoint.request_format = if format == "application/json" {
+                    Cow::Borrowed("application/json")
+                } else {
+                    Cow::Owned(format)
+                };
             }
         }
         for parameter in self.merged_parameters(indexed) {
@@ -1754,7 +1758,7 @@ fn naming_schema(compiler: &ZodCompiler, schema: &Value) -> Option<Value> {
         .map(|reference| {
             let mut object = Map::new();
             object.insert("$ref".into(), Value::String(reference));
-            Value::Object(object)
+            Value::Object(Box::new(object))
         })
 }
 

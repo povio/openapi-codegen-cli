@@ -74,7 +74,7 @@ pub fn generate_files(
         return Ok(None);
     }
     let mut take = |key: &str| match data.remove(key) {
-        Some(Value::Object(map)) => map,
+        Some(Value::Object(map)) => *map,
         _ => Map::new(),
     };
     let rendered = RenderedFiles {

@@ -762,7 +762,7 @@ impl<'a> ZodCompiler<'a> {
                             .and_then(|schema| schema.pointer(&format!("/properties/{required}")))
                     })
                     .cloned()
-                    .unwrap_or_else(|| Value::Object(Map::new()));
+                    .unwrap_or_else(|| Value::Object(Box::new(Map::new())));
                 properties.insert(required.clone(), found);
             }
             let required_schema = crate::json!({"type":"object","properties":properties,"required":standalone_required});
@@ -1376,7 +1376,7 @@ fn collect_extracted_enums(
         .map(|(code, (name, _))| {
             (
                 name.clone(),
-                Value::Object(candidates[code].schema_object.clone()),
+                Value::Object(Box::new(candidates[code].schema_object.clone())),
             )
         })
         .collect();
@@ -1768,7 +1768,7 @@ fn collect_schema_refs(value: &Value, refs: &mut HashSet<String>) {
                     refs.insert(reference.into_owned());
                 }
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !is_stray_array_keyword(object, key) {
                     collect_schema_refs(child, refs);
                 }
