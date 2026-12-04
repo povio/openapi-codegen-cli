@@ -218,17 +218,39 @@ pub fn generate_files(
     let write: files::WriteOptions = serde_json::from_str(&write_json)
         .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
     let use_cache = write.use_cache && setting.as_deref() != Some("0");
-    let compiled = compile_data_impl(source, yaml, options_json, use_cache)?;
-    let after_compile = started.elapsed();
-    let generated = files::generate_files(compiled.data, &options, &write)
-        .map_err(|error| Error::new(Status::GenericFailure, error))?;
-    if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
-        eprintln!(
-            "native files compile={:.3}ms files={:.3}ms",
-            after_compile.as_secs_f64() * 1000.0,
-            (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
-        );
-    }
+    let generated = if !use_cache {
+        let rendered = compile_rendered_files(source, yaml, &options)?;
+        let after_compile = started.elapsed();
+        let result = match rendered {
+            Some(rendered) => Some(
+                files::generate_files_from_rendered(rendered, &options, &write)
+                    .map_err(|error| Error::new(Status::GenericFailure, error))?,
+            ),
+            None => None,
+        };
+        if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+            eprintln!(
+                "native files compile={:.3}ms files={:.3}ms",
+                after_compile.as_secs_f64() * 1000.0,
+                (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
+            );
+        }
+        result
+    } else {
+        let compiled =
+            compile_data_with_options(source, yaml, options_json, Some(&options), true)?;
+        let after_compile = started.elapsed();
+        let result = files::generate_files(compiled.data, &options, &write)
+            .map_err(|error| Error::new(Status::GenericFailure, error))?;
+        if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+            eprintln!(
+                "native files compile={:.3}ms files={:.3}ms",
+                after_compile.as_secs_f64() * 1000.0,
+                (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
+            );
+        }
+        result
+    };
     let elapsed_micros = started.elapsed().as_micros() as i64;
     Ok(match generated {
         Some(generated) => NativeFilesResult {
@@ -252,10 +274,277 @@ pub fn generate_files(
     })
 }
 
+fn compile_rendered_files(
+    source: String,
+    yaml: bool,
+    options: &config::GenerateOptions,
+) -> Result<Option<files::RenderedFiles>> {
+    let started = std::time::Instant::now();
+    let document = openapi::parse_document(&source, yaml)
+        .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
+    let resolver = resolver::Resolver::new(&document, options)
+        .map_err(|error| Error::new(Status::InvalidArg, error))?;
+    let after_resolver = started.elapsed();
+    let extractor = endpoints::EndpointExtractor::new(&document, options, &resolver);
+    let mut endpoints = extractor
+        .extract()
+        .map_err(|error| Error::new(Status::GenericFailure, error))?;
+    let after_endpoints = started.elapsed();
+    let (generated, mut compiler) = extractor.into_generated_data();
+    let mut schema_owners = crate::json::Map::new();
+    let mut schema_refs = crate::json::Map::new();
+    if let Some(document_schemas) = document
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+    {
+        for name in document_schemas.keys() {
+            let reference = format!("#/components/schemas/{name}");
+            let zod_name = zod::schema_name(name, &options.schema_suffix);
+            schema_owners.insert(
+                zod_name.clone(),
+                Value::String(compiler.schema_owner(&reference)),
+            );
+            schema_refs.insert(zod_name, Value::String(reference));
+        }
+    }
+    let extracted_tags = compiler.extracted_schema_tags();
+    for (name, tag) in &extracted_tags {
+        schema_owners.insert(name.clone(), Value::String(tag.clone()));
+    }
+    for (name, tags) in generated.tags {
+        if extracted_tags.contains_key(&name) {
+            continue;
+        }
+        let tag = if tags.len() == 1 {
+            tags.into_iter()
+                .next()
+                .unwrap_or_else(|| options.default_tag.clone())
+        } else {
+            options.default_tag.clone()
+        };
+        schema_owners.insert(name, Value::String(tag));
+    }
+    let circular_schemas = compiler.circular_schema_names();
+    let mut generated_objects = compiler.take_extracted_schema_objects();
+    generated_objects.extend(generated.objects);
+    let generated_dependencies = generated.dependencies;
+    let topology_order: Vec<String> = resolver
+        .topology_order
+        .iter()
+        .map(|reference| {
+            zod::schema_name(
+                reference.rsplit('/').next().unwrap_or_default(),
+                &options.schema_suffix,
+            )
+        })
+        .collect();
+    let base_url = if options.base_url.is_empty() {
+        document
+            .pointer("/servers/0/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        options.base_url.clone()
+    };
+    let extracted_schemas = compiler.extracted_schema_codes();
+    compiler.freeze_runtime_tags();
+    let components = compiler
+        .compile_components_with_tags(&generated.first_tags)
+        .map_err(|error| Error::new(Status::GenericFailure, error))?;
+    let after_components = started.elapsed();
+    let schemas = order_compiled_schemas(components, generated.schemas, &topology_order);
+    let mut ordered_schemas = extracted_schemas;
+    ordered_schemas.extend(schemas);
+    let mut usage_tags: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<String>> =
+        rustc_hash::FxHashMap::default();
+    for (reference, tags) in &resolver.schema_tags {
+        let name = zod::schema_name(
+            reference.rsplit('/').next().unwrap_or_default(),
+            &options.schema_suffix,
+        );
+        if ordered_schemas.contains_key(&name) {
+            usage_tags
+                .entry(name)
+                .or_default()
+                .extend(tags.iter().cloned());
+        }
+    }
+    for endpoint in &endpoints {
+        let tag = endpoint.tag_or(&options.default_tag);
+        for name in endpoint.schema_names() {
+            let name = render::base_schema_name(name);
+            if ordered_schemas.contains_key(name) {
+                usage_tags
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(tag.to_string());
+            }
+        }
+    }
+    propagate_schema_usage_tags(&ordered_schemas, &mut usage_tags);
+    if options.models_in_modules {
+        for (name, tags) in compiler.extracted_schema_usage_tags() {
+            let tags = if tags.is_empty() {
+                extracted_tags.get(name).cloned().into_iter().collect()
+            } else {
+                tags.iter().cloned().collect()
+            };
+            usage_tags.insert(name.clone(), tags);
+        }
+    }
+    for (name, tags) in &usage_tags {
+        if extracted_tags.contains_key(name) {
+            continue;
+        }
+        let owner = if tags.len() == 1 {
+            tags.iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| options.default_tag.clone())
+        } else {
+            options.default_tag.clone()
+        };
+        schema_owners.insert(name.clone(), Value::String(owner));
+    }
+    let render_started = std::time::Instant::now();
+    render::resolve_parameter_types(&mut endpoints, &document);
+    let render_endpoints = &endpoints;
+    let (rendered_models, rendered_endpoints, rendered_queries, rendered_acl, rendered_shared) =
+        render_pool::install(|| {
+            let (models, (endpoints, (queries, (acl, shared)))) = rayon::join(
+                || {
+                    render::render_model_proxies(
+                        &document,
+                        &endpoints,
+                        &ordered_schemas,
+                        &schema_owners,
+                        &usage_tags,
+                        &schema_refs,
+                        &resolver.ordered_dependencies,
+                        &generated_objects,
+                        &generated_dependencies,
+                        &circular_schemas,
+                        options,
+                    )
+                },
+                || {
+                    rayon::join(
+                        || {
+                            render::render_endpoints(
+                                render_endpoints,
+                                &ordered_schemas,
+                                &schema_owners,
+                                options,
+                            )
+                        },
+                        || {
+                            rayon::join(
+                                || {
+                                    render::render_queries(
+                                        render_endpoints,
+                                        &document,
+                                        &schema_owners,
+                                        options,
+                                    )
+                                },
+                                || {
+                                    rayon::join(
+                                        || {
+                                            render::render_acl(
+                                                render_endpoints,
+                                                &schema_owners,
+                                                options,
+                                            )
+                                        },
+                                        || render::render_shared(render_endpoints, options),
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            );
+            (models, endpoints, queries, acl, shared)
+        })
+        .map_err(|error| Error::new(Status::GenericFailure, error))?;
+    let render_elapsed = render_started.elapsed();
+    let after_render = started.elapsed();
+    let acl_tag_count = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.has_acl())
+        .filter_map(endpoints::Endpoint::tag)
+        .collect::<rustc_hash::FxHashSet<_>>()
+        .len();
+    let rendered_complete = options.native_compact
+        && options.split_by_tags
+        && !options.inline_endpoints
+        && options.workspace_context.is_empty()
+        && (!options.acl
+            || (rendered_acl.len() == acl_tag_count && rendered_shared.contains_key("appAcl")));
+    let mut rendered_tags = indexmap::IndexSet::new();
+    for endpoint in &endpoints {
+        rendered_tags.insert(endpoint.tag_or(&options.default_tag).to_string());
+    }
+    rendered_tags.insert(options.default_tag.clone());
+    let tags = rendered_tags.into_iter().collect::<Vec<_>>();
+    drop(compiler);
+    drop(resolver);
+    // Free large intermediate trees off the critical path.
+    render_pool::release_in_background((
+        document,
+        endpoints,
+        ordered_schemas,
+        schema_owners,
+        usage_tags,
+        schema_refs,
+        generated_objects,
+        generated_dependencies,
+    ));
+    if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+        let finished = started.elapsed();
+        eprintln!(
+            "native profile resolver={:.3}ms endpoints={:.3}ms components={:.3}ms finalize={:.3}ms total={:.3}ms",
+            after_resolver.as_secs_f64() * 1000.0,
+            (after_endpoints - after_resolver).as_secs_f64() * 1000.0,
+            (after_components - after_endpoints).as_secs_f64() * 1000.0,
+            (finished - after_components).as_secs_f64() * 1000.0,
+            finished.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "native render parallel={:.3}ms assemble+json={:.3}ms",
+            render_elapsed.as_secs_f64() * 1000.0,
+            (finished - after_render).as_secs_f64() * 1000.0,
+        );
+    }
+    if !rendered_complete {
+        return Ok(None);
+    }
+    Ok(Some(files::RenderedFiles {
+        models: rendered_models,
+        endpoints: rendered_endpoints,
+        queries: rendered_queries,
+        acl: rendered_acl,
+        shared: rendered_shared,
+        tags,
+        base_url,
+    }))
+}
+
 fn compile_data_impl(
     source: String,
     yaml: bool,
     options_json: String,
+    cache_enabled: bool,
+) -> Result<NativeDataResult> {
+    compile_data_with_options(source, yaml, options_json, None, cache_enabled)
+}
+
+fn compile_data_with_options(
+    source: String,
+    yaml: bool,
+    options_json: String,
+    parsed_options: Option<&config::GenerateOptions>,
     cache_enabled: bool,
 ) -> Result<NativeDataResult> {
     let started = std::time::Instant::now();
@@ -273,17 +562,24 @@ fn compile_data_impl(
     }
     let document = openapi::parse_document(&source, yaml)
         .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
-    let options: config::GenerateOptions = serde_json::from_str(&options_json)
-        .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
-    let resolver = resolver::Resolver::new(&document, &options)
+    let owned_options;
+    let options: &config::GenerateOptions = match parsed_options {
+        Some(options) => options,
+        None => {
+            owned_options = serde_json::from_str(&options_json)
+                .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
+            &owned_options
+        }
+    };
+    let resolver = resolver::Resolver::new(&document, options)
         .map_err(|error| Error::new(Status::InvalidArg, error))?;
     let after_resolver = started.elapsed();
-    let extractor = endpoints::EndpointExtractor::new(&document, &options, &resolver);
+    let extractor = endpoints::EndpointExtractor::new(&document, options, &resolver);
     let mut endpoints = extractor
         .extract()
         .map_err(|error| Error::new(Status::GenericFailure, error))?;
     let after_endpoints = started.elapsed();
-    let (generated, compiler) = extractor.into_generated_data();
+    let (generated, mut compiler) = extractor.into_generated_data();
     let mut schema_owners = crate::json::Map::new();
     let mut schema_refs = crate::json::Map::new();
     if let Some(document_schemas) = document
@@ -320,7 +616,7 @@ fn compile_data_impl(
         schema_owners.insert(name, Value::String(tag));
     }
     let circular_schemas = compiler.circular_schema_names();
-    let mut generated_objects = compiler.extracted_schema_objects();
+    let mut generated_objects = compiler.take_extracted_schema_objects();
     generated_objects.extend(generated.objects);
     let generated_dependencies = generated.dependencies;
     let topology_order: Vec<String> = resolver
@@ -342,6 +638,7 @@ fn compile_data_impl(
         &options.base_url
     };
     let extracted_schemas = compiler.extracted_schema_codes();
+    compiler.freeze_runtime_tags();
     let components = compiler
         .compile_components_with_tags(&generated.first_tags)
         .map_err(|error| Error::new(Status::GenericFailure, error))?;
@@ -367,37 +664,8 @@ fn compile_data_impl(
         }
     }
     for endpoint in &endpoints {
-        let tag = endpoint
-            .get("tags")
-            .and_then(Value::as_array)
-            .and_then(|tags| tags.first())
-            .and_then(Value::as_str)
-            .unwrap_or(&options.default_tag);
-        let mut direct = Vec::new();
-        if let Some(name) = endpoint.get("response").and_then(Value::as_str) {
-            direct.push(name);
-        }
-        direct.extend(
-            endpoint
-                .get("errors")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|error| error.get("zodSchema").and_then(Value::as_str)),
-        );
-        direct.extend(
-            endpoint
-                .get("parameters")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .flat_map(|parameter| {
-                    ["zodSchema", "parameterSortingEnumSchemaName"]
-                        .into_iter()
-                        .filter_map(|key| parameter.get(key).and_then(Value::as_str))
-                }),
-        );
-        for name in direct {
+        let tag = endpoint.tag_or(&options.default_tag);
+        for name in endpoint.schema_names() {
             // Drop a use-site validation chain (`ExampleSchema.min(3)`) from referenced schemas.
             let name = render::base_schema_name(name);
             if ordered_schemas.contains_key(name) {
@@ -436,7 +704,7 @@ fn compile_data_impl(
         schema_owners.insert(name.clone(), Value::String(owner));
     }
     let render_started = std::time::Instant::now();
-    let parameter_types = render::resolve_parameter_types(&mut endpoints, &document);
+    render::resolve_parameter_types(&mut endpoints, &document);
     let render_endpoints = &endpoints;
     let (rendered_models, rendered_endpoints, rendered_queries, rendered_acl, rendered_shared) =
         render_pool::install(|| {
@@ -453,7 +721,7 @@ fn compile_data_impl(
                         &generated_objects,
                         &generated_dependencies,
                         &circular_schemas,
-                        &options,
+                        options,
                     )
                 },
                 || {
@@ -463,7 +731,7 @@ fn compile_data_impl(
                                 render_endpoints,
                                 &ordered_schemas,
                                 &schema_owners,
-                                &options,
+                                options,
                             )
                         },
                         || {
@@ -473,7 +741,7 @@ fn compile_data_impl(
                                         render_endpoints,
                                         &document,
                                         &schema_owners,
-                                        &options,
+                                        options,
                                     )
                                 },
                                 || {
@@ -482,10 +750,10 @@ fn compile_data_impl(
                                             render::render_acl(
                                                 render_endpoints,
                                                 &schema_owners,
-                                                &options,
+                                                options,
                                             )
                                         },
-                                        || render::render_shared(render_endpoints, &options),
+                                        || render::render_shared(render_endpoints, options),
                                     )
                                 },
                             )
@@ -496,25 +764,13 @@ fn compile_data_impl(
             (models, endpoints, queries, acl, shared)
         })
         .map_err(|error| Error::new(Status::GenericFailure, error))?;
-    render::restore_parameter_types(&mut endpoints, parameter_types);
     let render_elapsed = render_started.elapsed();
     let after_render = started.elapsed();
     let acl_tag_count = endpoints
         .iter()
-        .filter(|endpoint| {
-            endpoint
-                .get("acl")
-                .and_then(Value::as_array)
-                .is_some_and(|acl| !acl.is_empty())
-        })
-        .filter_map(|endpoint| {
-            endpoint
-                .get("tags")
-                .and_then(Value::as_array)
-                .and_then(|tags| tags.first())
-                .and_then(Value::as_str)
-        })
-        .collect::<std::collections::HashSet<_>>()
+        .filter(|endpoint| endpoint.has_acl())
+        .filter_map(endpoints::Endpoint::tag)
+        .collect::<rustc_hash::FxHashSet<_>>()
         .len();
     let rendered_complete = options.native_compact
         && options.split_by_tags
@@ -524,13 +780,7 @@ fn compile_data_impl(
             || (rendered_acl.len() == acl_tag_count && rendered_shared.contains_key("appAcl")));
     let mut rendered_tags = indexmap::IndexSet::new();
     for endpoint in &endpoints {
-        let tag = endpoint
-            .get("tags")
-            .and_then(Value::as_array)
-            .and_then(|tags| tags.first())
-            .and_then(Value::as_str)
-            .unwrap_or(&options.default_tag);
-        rendered_tags.insert(tag.to_string());
+        rendered_tags.insert(endpoint.tag_or(&options.default_tag).to_string());
     }
     rendered_tags.insert(options.default_tag.clone());
     let rendered_tags = rendered_tags.into_iter().collect::<Vec<_>>();
@@ -541,7 +791,7 @@ fn compile_data_impl(
         if rendered_complete {
             Value::Array(Vec::new())
         } else {
-            Value::Array(std::mem::take(&mut endpoints))
+            crate::json::to_value(&endpoints).unwrap()
         },
     );
     data.insert(
@@ -745,9 +995,18 @@ fn propagate_schema_usage_tags(
     .unwrap_or_else(|_| codes.iter().map(|&entry| scan(entry)).collect());
     while let Some(id) = pending.pop_front() {
         queued[id] = false;
-        let source = tags[id].as_ref().unwrap().clone();
         for &dependency in &dependencies[id] {
-            let target = tags[dependency].get_or_insert_with(Default::default);
+            // `dependency != id` is guaranteed by `scan`, so we can borrow both slots without
+            // cloning the entire source `FxHashSet`.
+            let (source_slot, target_slot) = if id < dependency {
+                let (left, right) = tags.split_at_mut(dependency);
+                (&left[id], &mut right[0])
+            } else {
+                let (left, right) = tags.split_at_mut(id);
+                (&right[0], &mut left[dependency])
+            };
+            let source = source_slot.as_ref().unwrap();
+            let target = target_slot.get_or_insert_with(Default::default);
             let previous = target.len();
             target.extend(source.iter().cloned());
             if target.len() != previous && !queued[dependency] {

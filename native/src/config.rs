@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::Deserialize;
 
 #[derive(Clone, Default, Deserialize)]
@@ -9,6 +7,110 @@ pub struct GenerateConfig {
     pub output_file_name_suffix: String,
     #[serde(default)]
     pub namespace_suffix: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateConfigs {
+    #[serde(default)]
+    pub models: Option<GenerateConfig>,
+    #[serde(default)]
+    pub endpoints: Option<GenerateConfig>,
+    #[serde(default)]
+    pub queries: Option<GenerateConfig>,
+    #[serde(default)]
+    pub acl: Option<GenerateConfig>,
+}
+
+impl GenerateConfigs {
+    #[inline]
+    pub fn get(&self, kind: &str) -> Option<&GenerateConfig> {
+        match kind {
+            "models" => self.models.as_ref(),
+            "endpoints" => self.endpoints.as_ref(),
+            "queries" => self.queries.as_ref(),
+            "acl" => self.acl.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportPath {
+    #[default]
+    Ts,
+    Relative,
+    Absolute,
+}
+
+impl<'de> Deserialize<'de> for ImportPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "relative" => Self::Relative,
+            "absolute" => Self::Absolute,
+            _ => Self::Ts,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestClient {
+    #[default]
+    Axios,
+    Native,
+}
+
+impl<'de> Deserialize<'de> for RestClient {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "native" => Self::Native,
+            _ => Self::Axios,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum MutationScope {
+    #[default]
+    Disabled,
+    All,
+    Include(Vec<String>),
+    Exclude(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for MutationScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = crate::json::Value::deserialize(deserializer)?;
+        Ok(match value {
+            crate::json::Value::Bool(true) => Self::All,
+            crate::json::Value::Object(object) => {
+                if let Some(include) = object.get("include").and_then(crate::json::Value::as_array) {
+                    Self::Include(
+                        include
+                            .iter()
+                            .filter_map(crate::json::Value::as_str)
+                            .map(str::to_string)
+                            .collect(),
+                    )
+                } else if let Some(exclude) =
+                    object.get("exclude").and_then(crate::json::Value::as_array)
+                {
+                    Self::Exclude(
+                        exclude
+                            .iter()
+                            .filter_map(crate::json::Value::as_str)
+                            .map(str::to_string)
+                            .collect(),
+                    )
+                } else {
+                    Self::Disabled
+                }
+            }
+            _ => Self::Disabled,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -113,13 +215,13 @@ pub struct GenerateOptions {
     #[serde(default)]
     pub ts_path: String,
     #[serde(default)]
-    pub import_path: String,
+    pub import_path: ImportPath,
     #[serde(default)]
-    pub configs: HashMap<String, GenerateConfig>,
+    pub configs: GenerateConfigs,
     #[serde(default)]
     pub rest_client_import_path: String,
-    #[serde(default = "default_rest_client")]
-    pub rest_client: String,
+    #[serde(default)]
+    pub rest_client: RestClient,
     #[serde(default = "default_zod_import_path")]
     pub zod_import_path: String,
     #[serde(default)]
@@ -159,11 +261,7 @@ pub struct GenerateOptions {
     #[serde(default)]
     pub workspace_context: Vec<String>,
     #[serde(default)]
-    pub mutation_scope: crate::json::Value,
-}
-
-fn default_rest_client() -> String {
-    "axios".into()
+    pub mutation_scope: MutationScope,
 }
 
 fn default_true() -> bool {

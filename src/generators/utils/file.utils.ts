@@ -118,6 +118,8 @@ export function removeStaleGeneratedFiles({
   removeEmptyDirectories(output);
 }
 
+const ROOT_GENERATED_FILES = new Set(["app-rest-client.ts", "queryModules.ts", "acl/app.ability.ts"]);
+
 function isGeneratedFile(filePath: string, output: string, generatedSuffixes: Set<string>) {
   const relativePath = path.relative(output, filePath);
   if (relativePath === ".openapi-codegen-cache.json") {
@@ -125,7 +127,7 @@ function isGeneratedFile(filePath: string, output: string, generatedSuffixes: Se
   }
 
   const normalizedRelativePath = relativePath.split(path.sep).join("/");
-  if (["app-rest-client.ts", "queryModules.ts", "acl/app.ability.ts"].includes(normalizedRelativePath)) {
+  if (ROOT_GENERATED_FILES.has(normalizedRelativePath)) {
     return true;
   }
 

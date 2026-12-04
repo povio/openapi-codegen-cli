@@ -4,17 +4,20 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
-    hash::{DefaultHasher, Hasher},
+    hash::Hasher,
     io::ErrorKind,
     path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf},
 };
 
 use crate::json::{Map, Value};
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHasher};
 use serde::Deserialize;
 
-use crate::{config::GenerateOptions, render::decapitalize};
+use crate::{
+    config::{GenerateOptions, RestClient},
+    render::decapitalize,
+};
 
 /// How the caller wants files handled, beyond what the generate options say.
 #[derive(Deserialize)]
@@ -23,7 +26,7 @@ pub struct WriteOptions {
     /// `path.resolve(output)`; manifest keys are this joined with each file's relative name.
     output_absolute: String,
     /// Content hashes of the previous run's files by absolute name, when generating incrementally.
-    previous: Option<HashMap<String, String>>,
+    previous: Option<FxHashMap<String, String>>,
     /// Identifies post-processing (the formatter); part of every content hash.
     #[serde(default)]
     salt: String,
@@ -48,6 +51,18 @@ pub struct GeneratedFiles {
     pub written: u32,
 }
 
+/// Direct rendered output from the native compiler, avoiding `Value` packing/unpacking
+/// on the hot `generate_files` path.
+pub struct RenderedFiles {
+    pub models: Map<String, Value>,
+    pub endpoints: Map<String, Value>,
+    pub queries: Map<String, Value>,
+    pub acl: Map<String, Value>,
+    pub shared: Map<String, Value>,
+    pub tags: Vec<String>,
+    pub base_url: String,
+}
+
 /// The generated files of a complete native render, or `None` when the render is incomplete.
 pub fn generate_files(
     mut data: Value,
@@ -58,8 +73,43 @@ pub fn generate_files(
     if data.get("renderedComplete") != Some(&Value::Bool(true)) {
         return Ok(None);
     }
+    let mut take = |key: &str| match data.remove(key) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let rendered = RenderedFiles {
+        models: take("renderedModels"),
+        endpoints: take("renderedEndpoints"),
+        queries: take("renderedQueries"),
+        acl: take("renderedAcl"),
+        shared: take("renderedShared"),
+        tags: match data.remove("renderedTags") {
+            Some(Value::Array(tags)) => tags
+                .into_iter()
+                .filter_map(|tag| match tag {
+                    Value::String(tag) => Some(tag),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        base_url: data
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+    generate_files_from_rendered(rendered, options, write).map(Some)
+}
+
+/// Turns already-rendered maps directly into output files without going through `Value::Object`.
+pub fn generate_files_from_rendered(
+    rendered: RenderedFiles,
+    options: &GenerateOptions,
+    write: &WriteOptions,
+) -> Result<GeneratedFiles, String> {
     let started = std::time::Instant::now();
-    let files = collect_files(data, options);
+    let files = collect_files(rendered, options);
     let after_collect = started.elapsed();
     let output_absolute = Path::new(&write.output_absolute);
     let prepared: Vec<(String, String, String, bool)> = crate::render_pool::install(|| {
@@ -73,12 +123,13 @@ pub fn generate_files(
                 };
                 let hash = content_hash(&write.salt, &content);
                 let name = format!("{}/{relative}", options.output);
-                let key = absolute_key(output_absolute, &relative);
-                let changed = write
-                    .previous
-                    .as_ref()
-                    .is_none_or(|previous| previous.get(&key) != Some(&hash))
-                    || !Path::new(&name).exists();
+                let changed = match write.previous.as_ref() {
+                    None => true,
+                    Some(previous) => {
+                        let key = absolute_key(output_absolute, &relative);
+                        previous.get(&key) != Some(&hash) || !Path::new(&name).exists()
+                    }
+                };
                 (name, content, hash, changed)
             })
             .collect()
@@ -118,60 +169,35 @@ pub fn generate_files(
             result.written,
         );
     }
-    Ok(Some(result))
+    Ok(result)
 }
 
 /// `[relative name, content]` in the order `generateFilesFromNativeOpenAPI` emits files.
-fn collect_files(
-    data: &mut Map<String, Value>,
-    options: &GenerateOptions,
-) -> Vec<(String, String)> {
-    let mut take = |key: &str| match data.remove(key) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-    let mut models = take("renderedModels");
-    let mut endpoints = take("renderedEndpoints");
-    let mut queries = take("renderedQueries");
-    let mut acl = take("renderedAcl");
-    let mut shared = take("renderedShared");
-    let tags: Vec<String> = match data.remove("renderedTags") {
-        Some(Value::Array(tags)) => tags
-            .into_iter()
-            .filter_map(|tag| match tag {
-                Value::String(tag) => Some(tag),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let base_url = data
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
+fn collect_files(mut rendered: RenderedFiles, options: &GenerateOptions) -> Vec<(String, String)> {
+    let base_url = rendered.base_url;
+    let tags = rendered.tags;
     let suffix = |kind: &str| {
         options
             .configs
             .get(kind)
-            .map(|config| config.output_file_name_suffix.clone())
+            .map(|config| config.output_file_name_suffix.as_str())
             .unwrap_or_default()
     };
-    let mut kinds: Vec<(String, &mut Map<String, Value>)> = vec![(suffix("models"), &mut models)];
+    let mut kinds: Vec<(&str, &mut Map<String, Value>)> =
+        vec![(suffix("models"), &mut rendered.models)];
     if !options.models_only {
-        kinds.push((suffix("endpoints"), &mut endpoints));
-        kinds.push((suffix("queries"), &mut queries));
+        kinds.push((suffix("endpoints"), &mut rendered.endpoints));
+        kinds.push((suffix("queries"), &mut rendered.queries));
         if options.acl {
-            kinds.push((suffix("acl"), &mut acl));
+            kinds.push((suffix("acl"), &mut rendered.acl));
         }
     }
 
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(tags.len() * kinds.len() + 4);
     for tag in &tags {
-        for (suffix, rendered) in kinds.iter_mut() {
+        for (suffix, map) in kinds.iter_mut() {
             // JavaScript skips missing and empty contents alike.
-            if let Some(Value::String(content)) = rendered.get_mut(tag)
+            if let Some(Value::String(content)) = map.get_mut(tag)
                 && !content.is_empty()
             {
                 files.push((tag_file_name(tag, suffix), std::mem::take(content)));
@@ -180,7 +206,7 @@ fn collect_files(
     }
     if !options.models_only {
         let mut shared_file = |key: &str, name: &str, files: &mut Vec<(String, String)>| {
-            if let Some(Value::String(content)) = shared.get_mut(key)
+            if let Some(Value::String(content)) = rendered.shared.get_mut(key)
                 && !content.is_empty()
             {
                 files.push((name.to_string(), std::mem::take(content)));
@@ -193,7 +219,7 @@ fn collect_files(
             shared_file("queryModules", "queryModules.ts", &mut files);
         }
         if options.rest_client_import_path.is_empty() {
-            let (client, path) = if options.rest_client == "native" {
+            let (client, path) = if options.rest_client == RestClient::Native {
                 ("NativeRestClient", "/native")
             } else {
                 ("RestClient", "/axios")
@@ -220,28 +246,46 @@ fn tag_file_name(tag: &str, suffix: &str) -> String {
 }
 
 /// `text.replace(/[ \t]+$/gm, "")`: drop spaces and tabs before every JavaScript line terminator
-/// and at the end.
+/// and at the end. Scans raw bytes directly (handling UTF-8 `\u{2028}`/`\u{2029}` = `E2 80 A8/A9`)
+/// instead of decoding every scalar value.
 pub(crate) fn trim_trailing_whitespace(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut output = String::new();
-    // Start of the current run of spaces and tabs, and how much of `text` is already copied.
     let mut run: Option<usize> = None;
     let mut copied = 0;
-    for (index, character) in text.char_indices() {
-        match character {
-            ' ' | '\t' => {
+    let mut index = 0;
+    while index < len {
+        match bytes[index] {
+            b' ' | b'\t' => {
                 run.get_or_insert(index);
+                index += 1;
             }
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+            b'\n' | b'\r' => {
                 if let Some(start) = run.take() {
                     output.push_str(&text[copied..start]);
                     copied = index;
                 }
+                index += 1;
             }
-            _ => run = None,
+            0xE2 if index + 2 < len
+                && bytes[index + 1] == 0x80
+                && matches!(bytes[index + 2], 0xA8 | 0xA9) =>
+            {
+                if let Some(start) = run.take() {
+                    output.push_str(&text[copied..start]);
+                    copied = index;
+                }
+                index += 3;
+            }
+            _ => {
+                run = None;
+                index += 1;
+            }
         }
     }
-    let end = run.unwrap_or(text.len());
-    if copied == 0 && end == text.len() {
+    let end = run.unwrap_or(len);
+    if copied == 0 && end == len {
         return Cow::Borrowed(text);
     }
     output.push_str(&text[copied..end]);
@@ -249,8 +293,8 @@ pub(crate) fn trim_trailing_whitespace(text: &str) -> Cow<'_, str> {
 }
 
 fn content_hash(salt: &str, content: &str) -> String {
-    // SipHash with fixed keys: stable between runs, which is all the manifest needs.
-    let mut hasher = DefaultHasher::new();
+    // Deterministic 64-bit hash: stable between runs, which is all the manifest needs.
+    let mut hasher = FxHasher::default();
     hasher.write(salt.as_bytes());
     hasher.write_u8(0);
     hasher.write(content.as_bytes());
@@ -268,7 +312,7 @@ fn absolute_key(output_absolute: &Path, relative: &str) -> String {
     }
 }
 
-const PARALLEL_WRITE_THRESHOLD: usize = 32;
+const PARALLEL_WRITE_THRESHOLD: usize = 8;
 
 /// Writes files whose content differs from disk, in parallel. Returns how many were written.
 fn write_files(files: &[(String, String)], skip_existing_check: bool) -> Result<u32, String> {

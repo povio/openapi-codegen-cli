@@ -34,7 +34,7 @@ export type NativeOutputFiles = {
 /**
  * Generates the output files natively: compile, render, name, trim, and (with `write`) write the
  * changed files, so rendered contents only reach JavaScript when they still need formatting.
- * Returns undefined when the options need the TypeScript renderer.
+ * Returns undefined when the native renderer does not support the options.
  */
 export function generateNativeOutputFiles(
   source: string,
@@ -46,9 +46,6 @@ export function generateNativeOutputFiles(
     options = { ...options, importPath: "relative" };
   }
   if (!supportsCompleteNativeRender(options)) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
     return undefined;
   }
   const result = generateNativeFiles(
@@ -58,9 +55,6 @@ export function generateNativeOutputFiles(
     JSON.stringify({ ...write, outputAbsolute: path.resolve(options.output) }),
   );
   if (!result.complete) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
     return undefined;
   }
   return {
@@ -71,18 +65,34 @@ export function generateNativeOutputFiles(
   };
 }
 
-/** Every generated file with its content, without writing anything. */
+/** Every generated file with its content, without writing anything. Throws for unsupported options. */
 export function generateFilesFromNativeOpenAPI(
   source: string,
   yaml: boolean,
   options: GenerateOptions,
-): GenerateFileData[] | undefined {
-  return generateNativeOutputFiles(source, yaml, options, {
+): GenerateFileData[] {
+  const output = generateNativeOutputFiles(source, yaml, options, {
     previous: null,
     salt: "",
     write: false,
     skipExistingCheck: true,
-  })?.changed;
+  });
+  if (!output) throw unsupportedNativeOptionsError(options);
+  return output.changed;
+}
+
+/** The error for options the native renderer cannot generate. */
+export function unsupportedNativeOptionsError(options: GenerateOptions) {
+  const unsupported = [
+    !options.splitByTags && "splitByTags: false",
+    options.inlineEndpoints && "inlineEndpoints: true",
+    (options.workspaceContext?.length ?? 0) > 0 && "workspaceContext",
+  ].filter(Boolean);
+  return new Error(
+    unsupported.length > 0
+      ? `OpenAPI codegen does not support these options: ${unsupported.join(", ")}`
+      : "OpenAPI codegen could not render the selected options",
+  );
 }
 
 export function supportsCompleteNativeRender(options: GenerateOptions) {

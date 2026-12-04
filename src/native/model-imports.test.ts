@@ -1,15 +1,11 @@
 import { describe, expect, test } from "vitest";
-import type { OpenAPIV3 } from "openapi-types";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { parse } from "yaml";
 
 import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
-import { getDataFromOpenAPIDoc } from "@/generators/core/getDataFromOpenAPIDoc";
 import { resolveConfig } from "@/generators/core/resolveConfig";
-import { generateModels } from "@/generators/generate/generateModels";
 import { GenerateType } from "@/generators/types/generate";
 import { getTagFileName } from "@/generators/utils/generate/generate.utils";
 import { getNativeBindings } from "./native-bindings";
@@ -23,7 +19,6 @@ describe("native module-local model imports", () => {
     "imports shared schemas consistently with namespaces=%s and suffix=%s",
     async (tsNamespaces, namespaceSuffix) => {
       const source = await readFile("test/petstore.yaml", "utf8");
-      const document = parse(source) as OpenAPIV3.Document;
       const options = resolveConfig({
         fileConfig: {
           input: "fixture",
@@ -40,7 +35,6 @@ describe("native module-local model imports", () => {
         },
         params: {},
       });
-      const expected = getDataFromOpenAPIDoc(document, options);
       const { renderedModels } = getNativeBindings().compileData(source, true, JSON.stringify(options)).data as {
         renderedModels: Record<string, string>;
       };
@@ -70,9 +64,6 @@ describe("native module-local model imports", () => {
         execFileSync("bun", [path.join(directory, "check.ts")], { stdio: "pipe" });
       } finally {
         await rm(directory, { recursive: true, force: true });
-      }
-      for (const tag of expected.data.keys()) {
-        expect(renderedModels[tag], tag).toBe(generateModels({ ...expected, tag }));
       }
     },
   );

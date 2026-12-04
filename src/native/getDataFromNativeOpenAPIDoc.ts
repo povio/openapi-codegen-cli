@@ -1,9 +1,9 @@
 import { OpenAPIV3 } from "openapi-types";
 
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
 import { Endpoint } from "@/generators/types/endpoint";
 import { GenerateData } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";
+import { ValidationError } from "@/generators/types/validation";
 import { getEndpointTag } from "@/generators/utils/tag.utils";
 
 import { compileNativeData } from "./native-bindings";
@@ -30,10 +30,18 @@ type NativeData = {
   document: OpenAPIV3.Document | null;
 };
 
-class NativeSchemaResolver {
+type DependencyGraph = {
+  refsDependencyGraph: Record<string, Set<string>>;
+  deepDependencyGraph: Record<string, Set<string>>;
+};
+
+/** Schema lookups over the native compiler's extraction, used for metadata and checks. */
+export class NativeSchemaResolver {
   readonly options: GenerateOptions;
   readonly openApiDoc: OpenAPIV3.Document;
-  readonly dependencyGraph: SchemaResolver["dependencyGraph"];
+  readonly dependencyGraph: DependencyGraph;
+  /** The native compiler does not report OpenAPI validation errors. */
+  readonly validationErrors: ValidationError[] = [];
 
   private readonly refByName: Map<string, string>;
   private readonly nameByRef: Map<string, string>;
@@ -159,6 +167,10 @@ class NativeSchemaResolver {
     return undefined;
   }
 
+  getSchemaByCompositeZodSchemaName(name: string): OpenAPIV3.SchemaObject | undefined {
+    return this.nativeData.generatedObjects[name];
+  }
+
   resolveObject<T>(value: OpenAPIV3.ReferenceObject | T): T {
     if (value && typeof value === "object" && "$ref" in value) {
       return this.resolveRef((value as OpenAPIV3.ReferenceObject).$ref) as T;
@@ -166,7 +178,6 @@ class NativeSchemaResolver {
     return value as T;
   }
 
-  // Like `SchemaResolver.getSchemaByRef`, for the TypeScript renderers used with native extraction.
   getSchemaByRef(ref: string) {
     return this.resolveRef(ref) as OpenAPIV3.SchemaObject;
   }
@@ -176,6 +187,9 @@ class NativeSchemaResolver {
   }
 
   private resolveRef(ref: string) {
+    if (ref.startsWith("#/x-native-schemas/")) {
+      return this.nativeData.generatedObjects[decodeURIComponent(ref.slice("#/x-native-schemas/".length))];
+    }
     const segments = normalizeRef(ref)
       .slice(2)
       .split("/")
@@ -187,6 +201,8 @@ class NativeSchemaResolver {
     return value;
   }
 }
+
+export type SchemaResolver = NativeSchemaResolver;
 
 function collectEnumObjects(document: OpenAPIV3.Document) {
   const enums = new Map<string, OpenAPIV3.SchemaObject>();
@@ -227,6 +243,8 @@ export function getDataFromNativeOpenAPIDoc(
   openApiDoc: OpenAPIV3.Document,
   options: GenerateOptions,
   nativeSource?: { source: string; yaml: boolean },
+  /** Skip extraction data the native renderer no longer needs; metadata needs the full data. */
+  compact = true,
 ) {
   const started = performance.now();
   const source = nativeSource?.source ?? JSON.stringify(openApiDoc);
@@ -234,13 +252,13 @@ export function getDataFromNativeOpenAPIDoc(
   const nativeResult = compileNativeData(
     source,
     nativeSource?.yaml ?? false,
-    JSON.stringify({ ...options, nativeCompact: true }),
+    JSON.stringify({ ...options, nativeCompact: compact }),
   );
   const afterNative = performance.now();
   const nativeData = nativeResult.data as NativeData;
   const afterParse = performance.now();
   const resolverDocument = nativeData.document ?? openApiDoc;
-  const resolver = new NativeSchemaResolver(resolverDocument, options, nativeData) as unknown as SchemaResolver;
+  const resolver = new NativeSchemaResolver(resolverDocument, options, nativeData);
   const afterResolver = performance.now();
   const data: GenerateData = new Map();
 

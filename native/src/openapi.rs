@@ -7,8 +7,7 @@ use crate::json::{Map, Value};
 pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::error::Error>> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     if yaml {
-        let value: serde_yaml::Value = serde_yaml::from_str(source)?;
-        return Ok(crate::json::to_value(value)?);
+        return Ok(serde_yaml::from_str(source)?);
     }
     if source.len() >= PARALLEL_PARSE_MIN_BYTES
         && let Some(document) = parse_json_in_parallel(source)
@@ -107,7 +106,14 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
             .unwrap_or_else(|_| units.iter().map(parse).collect());
     let mut values = parsed.into_iter();
     let mut next = || values.next().flatten();
-    let key = |range: &Range<usize>| serde_json::from_str::<String>(&source[range.clone()]).ok();
+    let key = |range: &Range<usize>| {
+        let raw = &source[range.start + 1..range.end - 1];
+        if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
+            Some(raw.to_string())
+        } else {
+            serde_json::from_str::<String>(&source[range.clone()]).ok()
+        }
+    };
 
     let mut document = Map::with_capacity(root.len());
     for (entry, plan) in root.iter().zip(plans) {

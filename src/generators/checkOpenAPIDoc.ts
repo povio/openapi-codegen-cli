@@ -3,9 +3,9 @@ import { styleText } from "node:util";
 import { OpenAPIV3 } from "openapi-types";
 
 import { log } from "@/helpers/cli.helper";
+import { getDataFromNativeOpenAPIDoc } from "@/native/getDataFromNativeOpenAPIDoc";
 
 import { VALIDATION_ERROR_TYPE_TITLE } from "./const/validation.const";
-import { getDataFromOpenAPIDoc } from "./core/getDataFromOpenAPIDoc";
 import { GenerateType } from "./types/generate";
 import { GenerateOptions } from "./types/options";
 import { ValidationErrorType } from "./types/validation";
@@ -14,7 +14,7 @@ import { getTagFileName } from "./utils/generate/generate.utils";
 import { groupByType } from "./utils/validation.utils";
 
 export function checkOpenAPIDoc(openApiDoc: OpenAPIV3.Document, options: GenerateOptions) {
-  const { resolver, data } = getDataFromOpenAPIDoc(openApiDoc, options);
+  const { resolver, data } = getDataFromNativeOpenAPIDoc(openApiDoc, options);
 
   if (resolver.validationErrors.length > 0) {
     const groupedErrors = groupByType(resolver.validationErrors);

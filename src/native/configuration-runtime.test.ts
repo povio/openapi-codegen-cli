@@ -4,35 +4,30 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
-import { renderParityCase } from "../../scripts/renderer-parity-cases";
-import { parityScenarios } from "../../scripts/renderer-parity-configs";
+import { renderScenario, scenarios } from "./test-scenarios";
 
-const layouts = parityScenarios.filter(({ name, invalid }) => name.startsWith("layout-") && !invalid);
+const layouts = scenarios.filter(({ name, invalid }) => name.startsWith("layout-") && !invalid);
+const supportedLayouts = layouts.filter(({ options }) => options.splitByTags);
 
 describe("generated model runtime across valid layouts", () => {
-  test("covers all 72 supported layout combinations", () => {
+  test("covers all 72 valid layout combinations", () => {
     expect(layouts).toHaveLength(72);
   });
 
-  test.each(layouts)("loads and validates models for $name", async (scenario) => {
+  test("reports unsplit layouts as unsupported", async () => {
     const source = await readFile("test/petstore.yaml", "utf8");
-    const previous = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = "1";
-    let generated;
-    try {
-      generated = renderParityCase(
-        source,
-        {
-          ...scenario,
-          options: { ...scenario.options, importPath: "relative" },
-        },
-        "native",
-      );
-    } finally {
-      if (previous === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-      else process.env.OPENAPI_CODEGEN_NATIVE = previous;
+    for (const scenario of layouts.filter(({ options }) => !options.splitByTags)) {
+      expect(renderScenario(source, scenario).route).toBe("unsupported");
     }
-    expect(["full-native", "hybrid-native"]).toContain(generated.route);
+  });
+
+  test.each(supportedLayouts)("loads and validates models for $name", async (scenario) => {
+    const source = await readFile("test/petstore.yaml", "utf8");
+    const generated = renderScenario(source, {
+      ...scenario,
+      options: { ...scenario.options, importPath: "relative" },
+    });
+    expect(generated.route).toBe("native");
     const models = generated.files.filter(({ fileName }) => fileName.endsWith(".models.ts"));
     expect(models.length).toBeGreaterThan(0);
     const directory = await mkdtemp(path.join(os.tmpdir(), "native-layout-runtime-"));

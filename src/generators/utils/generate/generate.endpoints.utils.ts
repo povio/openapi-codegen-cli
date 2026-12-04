@@ -1,7 +1,7 @@
 import { OpenAPIV3 } from "openapi-types";
 
 import { AXIOS_REQUEST_CONFIG_NAME, BODY_PARAMETER_NAME, DEFAULT_HEADERS } from "@/generators/const/endpoints.const";
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import { Endpoint, EndpointParameter } from "@/generators/types/endpoint";
 import { GenerateType } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";

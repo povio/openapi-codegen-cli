@@ -448,6 +448,15 @@ impl<V: Serialize> Serialize for Map<String, V> {
     }
 }
 
+impl<'de> Deserialize<'de> for Map<String, Value> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Object(map) => Ok(map),
+            _ => Err(serde::de::Error::custom("expected a JSON object")),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Value {
     /// The same values `serde_json::Value` deserializes to.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
@@ -493,8 +502,39 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::Array(list))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+                struct MapKey(String);
+                impl<'de> Deserialize<'de> for MapKey {
+                    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                        struct KeyVisitor;
+                        impl Visitor<'_> for KeyVisitor {
+                            type Value = MapKey;
+                            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                formatter.write_str("a map key")
+                            }
+                            fn visit_str<E>(self, value: &str) -> Result<MapKey, E> {
+                                Ok(MapKey(value.to_string()))
+                            }
+                            fn visit_string<E>(self, value: String) -> Result<MapKey, E> {
+                                Ok(MapKey(value))
+                            }
+                            fn visit_i64<E>(self, value: i64) -> Result<MapKey, E> {
+                                Ok(MapKey(value.to_string()))
+                            }
+                            fn visit_u64<E>(self, value: u64) -> Result<MapKey, E> {
+                                Ok(MapKey(value.to_string()))
+                            }
+                            fn visit_f64<E>(self, value: f64) -> Result<MapKey, E> {
+                                Ok(MapKey(value.to_string()))
+                            }
+                            fn visit_bool<E>(self, value: bool) -> Result<MapKey, E> {
+                                Ok(MapKey(if value { "true" } else { "false" }.to_string()))
+                            }
+                        }
+                        deserializer.deserialize_any(KeyVisitor)
+                    }
+                }
                 let mut map = Map::with_capacity(access.size_hint().unwrap_or(0).min(4096));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                while let Some((MapKey(key), value)) = access.next_entry::<MapKey, Value>()? {
                     map.insert(key, value);
                 }
                 Ok(Value::Object(map))
@@ -676,8 +716,74 @@ impl napi::bindgen_prelude::ToNapiValue for Value {
         env: napi::sys::napi_env,
         value: Self,
     ) -> napi::Result<napi::sys::napi_value> {
-        // SAFETY: forwarded unchanged from the caller's contract.
-        unsafe { serde_json::Value::to_napi_value(env, serde_json::Value::from(value)) }
+        use napi::{Error, Status, sys};
+        use std::ptr;
+
+        let mut out = ptr::null_mut();
+        match value {
+            Value::Null => {
+                let status = unsafe { sys::napi_get_null(env, &mut out) };
+                if status != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(status)));
+                }
+                Ok(out)
+            }
+            Value::Bool(b) => unsafe { bool::to_napi_value(env, b) },
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    if let Ok(i32_val) = i32::try_from(i) {
+                        unsafe { i32::to_napi_value(env, i32_val) }
+                    } else {
+                        unsafe { f64::to_napi_value(env, i as f64) }
+                    }
+                } else if let Some(u) = n.as_u64() {
+                    if let Ok(u32_val) = u32::try_from(u) {
+                        unsafe { u32::to_napi_value(env, u32_val) }
+                    } else {
+                        unsafe { f64::to_napi_value(env, u as f64) }
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    unsafe { f64::to_napi_value(env, f) }
+                } else {
+                    let status = unsafe { sys::napi_get_null(env, &mut out) };
+                    if status != sys::Status::napi_ok {
+                        return Err(Error::from_status(Status::from(status)));
+                    }
+                    Ok(out)
+                }
+            }
+            Value::String(s) => unsafe { String::to_napi_value(env, s) },
+            Value::Array(list) => {
+                let status =
+                    unsafe { sys::napi_create_array_with_length(env, list.len(), &mut out) };
+                if status != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(status)));
+                }
+                for (index, item) in list.into_iter().enumerate() {
+                    let elem = unsafe { Self::to_napi_value(env, item)? };
+                    let status = unsafe { sys::napi_set_element(env, out, index as u32, elem) };
+                    if status != sys::Status::napi_ok {
+                        return Err(Error::from_status(Status::from(status)));
+                    }
+                }
+                Ok(out)
+            }
+            Value::Object(map) => {
+                let status = unsafe { sys::napi_create_object(env, &mut out) };
+                if status != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(status)));
+                }
+                for (key, val) in map {
+                    let napi_key = unsafe { String::to_napi_value(env, key)? };
+                    let napi_val = unsafe { Self::to_napi_value(env, val)? };
+                    let status = unsafe { sys::napi_set_property(env, out, napi_key, napi_val) };
+                    if status != sys::Status::napi_ok {
+                        return Err(Error::from_status(Status::from(status)));
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 }
 

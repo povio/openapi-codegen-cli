@@ -2,7 +2,7 @@
 import { OpenAPIV3 } from "openapi-types";
 
 import { ALLOWED_PARAM_MEDIA_TYPES, PRIMITIVE_TYPE_LIST } from "@/generators/const/openapi.const";
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import {
   ParameterObject,
   PrimitiveType,
