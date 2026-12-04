@@ -14,7 +14,7 @@ pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::er
     {
         return Ok(document);
     }
-    Ok(serde_json::from_str(source)?)
+    Ok(sonic_rs::from_str(source)?)
 }
 
 /// Below this, splitting the document costs more than it saves.
@@ -100,7 +100,7 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
             }
         }
     }
-    let parse = |range: &Range<usize>| serde_json::from_str::<Value>(&source[range.clone()]).ok();
+    let parse = |range: &Range<usize>| sonic_rs::from_str::<Value>(&source[range.clone()]).ok();
     let parsed: Vec<Option<Value>> =
         crate::render_pool::install(|| units.par_iter().map(parse).collect())
             .unwrap_or_else(|_| units.iter().map(parse).collect());

@@ -487,12 +487,13 @@ fn compile_rendered_files(
     }
     rendered_tags.insert(options.default_tag.clone());
     let tags = rendered_tags.into_iter().collect::<Vec<_>>();
+    // Endpoints borrow `document`, so they go before it can move to the release thread.
+    drop(endpoints);
     drop(compiler);
     drop(resolver);
     // Free large intermediate trees off the critical path.
     render_pool::release_in_background((
         document,
-        endpoints,
         ordered_schemas,
         schema_owners,
         usage_tags,
@@ -912,11 +913,12 @@ fn compile_data_with_options(
         crate::json::to_value(rendered_tags).unwrap(),
     );
     // Borrowers of `document` must go before it can move to the release thread.
+    drop(endpoints);
     drop(compiler);
     drop(resolver);
     let document = if rendered_complete {
         // Freeing the parsed document is a sizeable share of a compile.
-        render_pool::release_in_background((document, endpoints));
+        render_pool::release_in_background(document);
         Value::Null
     } else {
         document

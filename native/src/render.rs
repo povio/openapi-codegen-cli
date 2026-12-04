@@ -44,9 +44,10 @@ pub fn render_model_proxies(
         .iter()
         .filter_map(|(name, code)| code.as_str().map(|code| (name.as_str(), code)))
         .collect();
+    // Only keep tokens that actually name a schema: skips ~95% of Zod/property tokens.
     let identifiers_by_schema: HashMap<&str, Vec<&str>> = schema_entries
         .into_par_iter()
-        .map(|(name, code)| (name, schema_identifiers(code)))
+        .map(|(name, code)| (name, schema_identifiers_in(code, schemas)))
         .collect();
     let (render_dependencies, composite_dependencies) = rayon::join(
         || {
@@ -1887,28 +1888,36 @@ fn compiled_component_dependencies(
     schema_refs: &Map<String, Value>,
     identifiers_by_schema: &HashMap<&str, Vec<&str>>,
 ) -> IndexMap<String, Vec<String>> {
-    let mut result = IndexMap::default();
-    for name in schemas.keys() {
-        let Some(reference) = schema_refs.get(name).and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(identifiers) = identifiers_by_schema.get(name.as_str()) else {
-            continue;
-        };
-        let mut values = Vec::new();
-        for &candidate in identifiers {
-            if candidate == name {
-                continue;
-            }
-            if let Some(candidate_ref) = schema_refs.get(candidate).and_then(Value::as_str) {
-                if !values.iter().any(|value| value == candidate_ref) {
+    let entries: Vec<(&str, &str)> = schemas
+        .keys()
+        .filter_map(|name| {
+            schema_refs
+                .get(name)
+                .and_then(Value::as_str)
+                .map(|reference| (name.as_str(), reference))
+        })
+        .collect();
+    let computed: Vec<(&str, Vec<String>)> = entries
+        .into_par_iter()
+        .filter_map(|(name, reference)| {
+            let identifiers = identifiers_by_schema.get(name)?;
+            let mut values = Vec::new();
+            for &candidate in identifiers {
+                if candidate == name {
+                    continue;
+                }
+                if let Some(candidate_ref) = schema_refs.get(candidate).and_then(Value::as_str)
+                    && !values.iter().any(|value| value == candidate_ref)
+                {
                     values.push(candidate_ref.to_string());
                 }
             }
-        }
-        if !values.is_empty() {
-            result.insert(reference.to_string(), values);
-        }
+            (!values.is_empty()).then_some((reference, values))
+        })
+        .collect();
+    let mut result = IndexMap::with_capacity_and_hasher(computed.len(), FxBuildHasher);
+    for (reference, values) in computed {
+        result.insert(reference.to_string(), values);
     }
     result
 }
@@ -1919,7 +1928,6 @@ fn augment_render_dependencies(
     dependencies: &IndexMap<String, Vec<String>>,
     identifiers_by_schema: &HashMap<&str, Vec<&str>>,
 ) -> IndexMap<String, Vec<String>> {
-    let mut result = dependencies.clone();
     let name_by_ref: HashMap<&str, &str> = schema_refs
         .iter()
         .filter_map(|(name, reference)| {
@@ -1937,32 +1945,59 @@ fn augment_render_dependencies(
                 .map(|reference| (name.as_str(), (reference, index)))
         })
         .collect();
-    for name in schemas.keys() {
-        let Some(reference) = schema_refs.get(name).and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(identifiers) = identifiers_by_schema.get(name.as_str()) else {
-            continue;
-        };
-        if identifiers.is_empty() {
-            continue;
-        }
-        let values = result.entry(reference.to_string()).or_default();
-        let plain_names: HashSet<&str> = values
-            .iter()
-            .filter_map(|child| name_by_ref.get(child.as_str()).copied())
-            .collect();
-        let mut additions: Vec<(&str, usize)> = identifiers
-            .iter()
-            .copied()
-            .filter(|candidate| *candidate != name && !plain_names.contains(candidate))
-            .filter_map(|candidate| ref_by_name.get(candidate).copied())
-            .collect();
-        additions.sort_unstable_by_key(|(_, index)| *index);
-        let additions = additions
-            .into_iter()
-            .map(|(candidate_ref, _)| candidate_ref.to_string());
-        values.extend(additions);
+    let entries: Vec<(&str, &str)> = schemas
+        .keys()
+        .filter_map(|name| {
+            schema_refs
+                .get(name)
+                .and_then(Value::as_str)
+                .map(|reference| (name.as_str(), reference))
+        })
+        .collect();
+    // Compute only the missing dependency additions per schema in parallel, then apply in order.
+    let additions_by_ref: Vec<(&str, Vec<&str>)> = entries
+        .into_par_iter()
+        .filter_map(|(name, reference)| {
+            let identifiers = identifiers_by_schema.get(name)?;
+            if identifiers.is_empty() {
+                return None;
+            }
+            let existing = dependencies.get(reference);
+            let mut additions: Vec<(&str, usize)> = identifiers
+                .iter()
+                .copied()
+                .filter(|&candidate| {
+                    if candidate == name {
+                        return false;
+                    }
+                    let Some(existing) = existing else {
+                        return true;
+                    };
+                    !existing
+                        .iter()
+                        .any(|child| name_by_ref.get(child.as_str()) == Some(&candidate))
+                })
+                .filter_map(|candidate| ref_by_name.get(candidate).copied())
+                .collect();
+            if additions.is_empty() {
+                return None;
+            }
+            additions.sort_unstable_by_key(|(_, index)| *index);
+            Some((
+                reference,
+                additions
+                    .into_iter()
+                    .map(|(candidate_ref, _)| candidate_ref)
+                    .collect(),
+            ))
+        })
+        .collect();
+    let mut result = dependencies.clone();
+    for (reference, additions) in additions_by_ref {
+        result
+            .entry(reference.to_string())
+            .or_default()
+            .extend(additions.into_iter().map(str::to_string));
     }
     result
 }
@@ -2005,13 +2040,15 @@ fn enqueue_deep_dependency<'a>(
     }
 }
 
-fn schema_identifiers(code: &str) -> Vec<&str> {
+fn schema_identifiers_in<'a>(code: &'a str, schemas: &Map<String, Value>) -> Vec<&'a str> {
     let mut result = Vec::new();
-    let mut seen = HashSet::default();
     for candidate in code.split(|character: char| {
         !(character.is_ascii_alphanumeric() || character == '_' || character == '$')
     }) {
-        if !candidate.is_empty() && seen.insert(candidate) {
+        if !candidate.is_empty()
+            && schemas.contains_key(candidate)
+            && !result.contains(&candidate)
+        {
             result.push(candidate);
         }
     }
@@ -2514,7 +2551,7 @@ fn render_inline_endpoints(
 
 #[derive(Clone)]
 struct FunctionParam<'a> {
-    source: &'a EndpointParameter,
+    source: &'a EndpointParameter<'a>,
     name: String,
     kind: ParameterKind,
     required: bool,
@@ -2653,7 +2690,7 @@ pub fn resolve_parameter_types(endpoints: &mut [Endpoint], document: &Value) {
     {
         parameter.resolved_schema_type = parameter
             .parameter_object
-            .as_ref()
+            .as_deref()
             .and_then(|object| object.pointer("/schema/$ref"))
             .and_then(Value::as_str)
             .and_then(|reference| resolve_document_ref(document, reference))
@@ -2678,7 +2715,7 @@ fn primitive_parameter_type(parameter: &EndpointParameter) -> String {
     match parameter.resolved_schema_type.as_ref().or_else(|| {
         parameter
             .parameter_object
-            .as_ref()
+            .as_deref()
             .and_then(|object| object.pointer("/schema/type"))
     }) {
         Some(Value::Array(types)) if !types.is_empty() => {
@@ -2800,8 +2837,8 @@ fn render_param_parse(
     let schema = parameter.zod_schema.as_str();
     let required = parameter
         .parameter_object
-        .as_ref()
-        .or(parameter.body_object.as_ref())
+        .as_deref()
+        .or(parameter.body_object.as_deref())
         .and_then(|object| object.get("required"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -4257,10 +4294,10 @@ fn page_param_type(endpoint: &Endpoint) -> &'static str {
 /// Copies of `endpoints` in which cursor paginated GET endpoints are marked
 /// `cursor_paginated`. `None` when infinite queries are off or no endpoint is cursor paginated.
 fn with_cursor_pagination<'e>(
-    endpoints: &'e [Endpoint],
+    endpoints: &'e [Endpoint<'e>],
     document: &Value,
     options: &GenerateOptions,
-) -> Option<Vec<Cow<'e, Endpoint>>> {
+) -> Option<Vec<Cow<'e, Endpoint<'e>>>> {
     if !options.infinite_queries {
         return None;
     }
@@ -4330,7 +4367,7 @@ fn detect_cursor_paginated(endpoint: &Endpoint, document: &Value, options: &Gene
     }
     endpoint
         .response_object
-        .as_ref()
+        .as_deref()
         .and_then(|response| response.get("content"))
         .and_then(Value::as_object)
         .is_some_and(|content| {
@@ -5039,8 +5076,8 @@ fn parameter_description(parameter: &EndpointParameter) -> String {
     let mut parts = Vec::new();
     if let Some(description) = parameter
         .parameter_object
-        .as_ref()
-        .or(parameter.body_object.as_ref())
+        .as_deref()
+        .or(parameter.body_object.as_deref())
         .and_then(|object| object.get("description"))
         .and_then(Value::as_str)
         .filter(|description| !description.is_empty())
@@ -5049,7 +5086,7 @@ fn parameter_description(parameter: &EndpointParameter) -> String {
     }
     let media = parameter
         .body_object
-        .as_ref()
+        .as_deref()
         .and_then(|body| body.get("content"))
         .and_then(Value::as_object)
         .and_then(|content| {
@@ -5063,7 +5100,7 @@ fn parameter_description(parameter: &EndpointParameter) -> String {
         .or_else(|| {
             parameter
                 .parameter_object
-                .as_ref()
+                .as_deref()
                 .and_then(|object| object.get("schema"))
         })
         .filter(|schema| schema.get("$ref").is_none());
@@ -5401,9 +5438,9 @@ fn render_media_upload_body(
 }
 
 fn update_query_endpoints<'a>(
-    mutation: &Endpoint,
-    endpoints: &'a [&'a Endpoint],
-) -> Vec<&'a Endpoint> {
+    mutation: &Endpoint<'_>,
+    endpoints: &'a [&'a Endpoint<'a>],
+) -> Vec<&'a Endpoint<'a>> {
     let mutation_names: HashSet<&str> = mutation.parameters.iter()
         .map(|param| param.name.as_str())
         .collect();
@@ -5417,7 +5454,7 @@ fn update_query_endpoints<'a>(
                     .filter(|param| {
                         param
                             .parameter_object
-                            .as_ref()
+                            .as_deref()
                             .and_then(|object| object.get("required"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false)
@@ -5885,7 +5922,7 @@ mod cursor_pagination_tests {
         })
     }
 
-    fn typed_endpoint(parameters: Vec<Value>, response: Value) -> Endpoint {
+    fn typed_endpoint(parameters: Vec<Value>, response: Value) -> Endpoint<'static> {
         crate::json::from_value(endpoint(parameters, response)).unwrap()
     }
 

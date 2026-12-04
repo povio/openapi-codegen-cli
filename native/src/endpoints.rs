@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 use rayon::prelude::*;
 
@@ -16,7 +16,7 @@ use crate::{
 /// order matches the order the keys were first written in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Endpoint {
+pub struct Endpoint<'a> {
     pub method: String,
     pub path: String,
     pub operation_name: String,
@@ -30,7 +30,7 @@ pub struct Endpoint {
     #[serde(default = "default_request_format")]
     pub request_format: String,
     #[serde(default)]
-    pub parameters: Vec<EndpointParameter>,
+    pub parameters: Vec<EndpointParameter<'a>>,
     #[serde(default = "default_response")]
     pub response: String,
     #[serde(default)]
@@ -44,7 +44,7 @@ pub struct Endpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_object: Option<Value>,
+    pub response_object: Option<Cow<'a, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_description: Option<String>,
     /// Only present for a non-empty `x-acl`.
@@ -133,7 +133,7 @@ fn describe_status_code(status_code: &str) -> String {
 }
 
 /// `getOperationDescriptor`: the operation's id, or its method and path.
-fn operation_descriptor(operation: &Map<String, Value>, endpoint: &Endpoint) -> String {
+fn operation_descriptor(operation: &Map<String, Value>, endpoint: &Endpoint<'_>) -> String {
     match operation.get("operationId").and_then(Value::as_str) {
         Some(operation_id) => operation_id.to_string(),
         None => format!("{} {}", endpoint.method, endpoint.path),
@@ -174,7 +174,7 @@ fn default_response() -> String {
     "z.void()".into()
 }
 
-impl Endpoint {
+impl Endpoint<'_> {
     /// The first tag, which owns the endpoint's generated modules.
     pub fn tag(&self) -> Option<&str> {
         self.tags.as_deref()?.first().map(String::as_str)
@@ -245,7 +245,7 @@ impl ParameterKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EndpointParameter {
+pub struct EndpointParameter<'a> {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: ParameterKind,
@@ -254,10 +254,10 @@ pub struct EndpointParameter {
     pub zod_schema: String,
     /// The resolved OpenAPI request body, for the body parameter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_object: Option<Value>,
+    pub body_object: Option<Cow<'a, Value>>,
     /// The resolved OpenAPI parameter, for query, header and path parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parameter_object: Option<Value>,
+    pub parameter_object: Option<Cow<'a, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameter_sorting_enum_schema_name: Option<String>,
     /// Render-only: the OpenAPI `type` of the parameter's `$ref` schema target.
@@ -265,7 +265,7 @@ pub struct EndpointParameter {
     pub resolved_schema_type: Option<Value>,
 }
 
-impl EndpointParameter {
+impl EndpointParameter<'_> {
     /// The parameter's zod schema, then its sorting enum schema.
     pub fn schema_names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.zod_schema.as_str())
@@ -387,26 +387,26 @@ struct State {
 
 /// The state changes extracting an operation makes. [`Apply`] makes them as they happen; a
 /// [`Recorder`] keeps them so operations can be extracted in parallel and replayed in order.
-trait Effects {
+trait Effects<'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String>;
     fn register_reference_usage(&self, reference: &str, tag: &str);
     fn set_generated_schema(&self, name: String, code: String, tag: &str);
-    fn set_generated_object(&self, name: &str, schema: &Value);
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>);
     fn set_generated_dependencies(&self, name: &str, dependencies: Vec<String>);
 }
 
-enum Effect {
+enum Effect<'a> {
     Reference(String, String),
     Usage(String, String),
     Schema(String, String, String),
-    Object(String, Value),
+    Object(String, Cow<'a, Value>),
     Dependencies(String, Vec<String>),
 }
 
 #[derive(Default)]
-struct Recorder(RefCell<Vec<Effect>>);
+struct Recorder<'a>(RefCell<Vec<Effect<'a>>>);
 
-impl Effects for Recorder {
+impl<'a> Effects<'a> for Recorder<'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
         let effect = Effect::Reference(reference.to_string(), tag.to_string());
         self.0.borrow_mut().push(effect);
@@ -424,8 +424,8 @@ impl Effects for Recorder {
             .push(Effect::Schema(name, code, tag.to_string()));
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
-        let effect = Effect::Object(name.to_string(), schema.clone());
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
+        let effect = Effect::Object(name.to_string(), schema);
         self.0.borrow_mut().push(effect);
     }
 
@@ -442,7 +442,7 @@ struct Apply<'x, 'a> {
     state: &'x State,
 }
 
-impl Effects for Apply<'_, '_> {
+impl<'a> Effects<'a> for Apply<'_, 'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
         Apply::register_reference(self, reference, tag)
     }
@@ -455,7 +455,7 @@ impl Effects for Apply<'_, '_> {
         Apply::set_generated_schema(self, name, code, tag)
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
         Apply::set_generated_object(self, name, schema)
     }
 
@@ -511,7 +511,7 @@ impl<'a> EndpointExtractor<'a> {
         }
     }
 
-    pub fn extract(&self) -> Result<Vec<Endpoint>, String> {
+    pub fn extract(&self) -> Result<Vec<Endpoint<'a>>, String> {
         if !self.context.ownership_shapes_code() {
             return self.extract_with(true);
         }
@@ -549,7 +549,7 @@ impl<'a> EndpointExtractor<'a> {
 
     /// Extracts every operation, in parallel when `parallel` (only valid when ownership does not
     /// shape compiled code) and otherwise one after another.
-    fn extract_with(&self, parallel: bool) -> Result<Vec<Endpoint>, String> {
+    fn extract_with(&self, parallel: bool) -> Result<Vec<Endpoint<'a>>, String> {
         let mut name_counts = HashMap::default();
         for operation in &self.context.resolver.operations {
             *name_counts.entry(operation.name.as_str()).or_insert(0usize) += 1;
@@ -573,7 +573,7 @@ impl<'a> EndpointExtractor<'a> {
         // `ownership_shapes_code`), so operations are independent until their state changes, which
         // are replayed in operation order: the result matches extracting one after another.
         let context = &self.context;
-        let extracted: Vec<Result<(Endpoint, Vec<Effect>), String>> =
+        let extracted: Vec<Result<(Endpoint<'a>, Vec<Effect<'a>>), String>> =
             crate::render_pool::install(|| {
                 operations
                     .par_iter()
@@ -632,7 +632,7 @@ impl<'a> Context<'a> {
         names
     }
 
-    fn register_inline_references<E: Effects>(
+    fn register_inline_references<E: Effects<'a>>(
         &self,
         schema: &Value,
         tag: &str,
@@ -687,12 +687,12 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn extract_operation<E: Effects>(
+    fn extract_operation<E: Effects<'a>>(
         &self,
         indexed: &IndexedOperation<'a>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Endpoint, String> {
+    ) -> Result<Endpoint<'a>, String> {
         let operation = indexed.operation;
         let optional_string = |key: &str| {
             operation
@@ -837,7 +837,7 @@ impl<'a> Context<'a> {
                         && complexity(schema_object) >= COMPLEXITY_THRESHOLD
                     {
                         effects.set_generated_schema(resolved.clone(), code, &indexed.tag);
-                        effects.set_generated_object(&resolved, schema_object);
+                        effects.set_generated_object(&resolved, Cow::Borrowed(schema_object));
                         effects.set_generated_dependencies(
                             &resolved,
                             self.generated_dependency_names_from_references(&references),
@@ -848,7 +848,7 @@ impl<'a> Context<'a> {
                         && endpoint.response.is_empty()
                     {
                         endpoint.response = response_zod;
-                        endpoint.response_object = Some(response.clone());
+                        endpoint.response_object = Some(Cow::Borrowed(response));
                         if let Some(description) = description() {
                             endpoint.response_description = Some(description);
                         }
@@ -949,7 +949,7 @@ impl<'a> Context<'a> {
     fn endpoint_acl(
         &self,
         operation: &Map<String, Value>,
-        endpoint: &Endpoint,
+        endpoint: &Endpoint<'_>,
     ) -> (Option<Vec<EndpointAcl>>, Vec<String>) {
         let mut missing = Vec::new();
         let Some(acl) = operation.get("x-acl").and_then(Value::as_array) else {
@@ -1002,7 +1002,7 @@ impl<'a> Context<'a> {
         None
     }
 
-    fn acl_condition(&self, name: &str, acl: &[Value], endpoint: &Endpoint) -> Option<AclCondition> {
+    fn acl_condition(&self, name: &str, acl: &[Value], endpoint: &Endpoint<'_>) -> Option<AclCondition> {
         let condition_path = acl
             .first()?
             .pointer(&format!("/conditions/{name}"))?
@@ -1028,7 +1028,7 @@ impl<'a> Context<'a> {
                 .find(|parameter| segments.first().copied() == Some(parameter.name.as_str()))
         };
         if let Some(parameter) = matched_param {
-            let parameter_object = parameter.parameter_object.as_ref();
+            let parameter_object = parameter.parameter_object.as_deref();
             required = parameter_object
                 .and_then(|object| object.get("required"))
                 .and_then(Value::as_bool);
@@ -1049,7 +1049,7 @@ impl<'a> Context<'a> {
             .iter()
             .find(|parameter| parameter.body_object.is_some())
         {
-            let body_object = body.body_object.as_ref()?;
+            let body_object = body.body_object.as_deref()?;
             let content = body_object.get("content")?.as_object()?;
             let (_, media) = content.iter().find(|(name, _)| is_parameter_media(name))?;
             schema = media.get("schema");
@@ -1107,13 +1107,13 @@ impl<'a> Context<'a> {
         Some(condition)
     }
 
-    fn body_parameter<E: Effects>(
+    fn body_parameter<E: Effects<'a>>(
         &self,
-        raw_body: &Value,
+        raw_body: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<(EndpointParameter, String)>, String> {
+    ) -> Result<Option<(EndpointParameter<'a>, String)>, String> {
         let body = self.resolve(raw_body).unwrap_or(raw_body);
         let Some(body_obj) = body.as_object() else {
             return Ok(None);
@@ -1158,7 +1158,7 @@ impl<'a> Context<'a> {
             self.resolve_schema_name(naming, actual, code.clone(), Some(&fallback), &indexed.tag)?;
         if naming.get("$ref").is_none() && complexity(actual) >= COMPLEXITY_THRESHOLD {
             effects.set_generated_schema(resolved.clone(), code, &indexed.tag);
-            effects.set_generated_object(&resolved, actual);
+            effects.set_generated_object(&resolved, Cow::Borrowed(actual));
             effects.set_generated_dependencies(
                 &resolved,
                 self.generated_dependency_names_from_references(&references),
@@ -1177,7 +1177,7 @@ impl<'a> Context<'a> {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             zod_schema: zod,
-            body_object: Some(body.clone()),
+            body_object: Some(Cow::Borrowed(body)),
             parameter_object: None,
             parameter_sorting_enum_schema_name: None,
             resolved_schema_type: None,
@@ -1210,13 +1210,13 @@ impl<'a> Context<'a> {
         values.into_iter().map(|(_, value)| value).collect()
     }
 
-    fn parameter<E: Effects>(
+    fn parameter<E: Effects<'a>>(
         &self,
-        raw: &Value,
+        raw: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<EndpointParameter>, String> {
+    ) -> Result<Option<EndpointParameter<'a>>, String> {
         let param = self.resolve(raw).unwrap_or(raw);
         let Some(obj) = param.as_object() else {
             return Ok(None);
@@ -1235,6 +1235,7 @@ impl<'a> Context<'a> {
         } else {
             obj.get("schema").unwrap_or(&Value::Null)
         };
+        let document_schema = schema;
         let mut described_schema;
         let schema = if self.options.with_description {
             described_schema = schema.clone();
@@ -1309,7 +1310,14 @@ impl<'a> Context<'a> {
         };
         if naming.get("$ref").is_none() && complexity(actual) >= COMPLEXITY_THRESHOLD {
             effects.set_generated_schema(zod.clone(), composed_code, &indexed.tag);
-            effects.set_generated_object(&zod, actual);
+            // `actual` is the document's schema unless it is the local copy carrying the
+            // parameter's description.
+            let object = match self.resolve(schema) {
+                Some(target) => Cow::Borrowed(target),
+                None if self.options.with_description => Cow::Owned(actual.clone()),
+                None => Cow::Borrowed(document_schema),
+            };
+            effects.set_generated_object(&zod, object);
             effects.set_generated_dependencies(
                 &zod,
                 self.generated_dependency_names_from_references(&references),
@@ -1329,7 +1337,7 @@ impl<'a> Context<'a> {
             description: None,
             zod_schema: zod,
             body_object: None,
-            parameter_object: Some(param.clone()),
+            parameter_object: Some(Cow::Borrowed(param)),
             parameter_sorting_enum_schema_name: None,
             resolved_schema_type: None,
         };
@@ -1358,7 +1366,7 @@ impl<'a> Context<'a> {
         Ok(Some(result))
     }
 
-    fn resolve<'b>(&'b self, value: &'b Value) -> Option<&'b Value> {
+    fn resolve(&self, value: &Value) -> Option<&'a Value> {
         let reference = value.get("$ref")?.as_str()?;
         reference.strip_prefix('#')?;
         self.resolver.resolve_ref(reference)
@@ -1447,7 +1455,7 @@ impl<'a> Context<'a> {
             .unwrap_or(code))
     }
 
-    fn register_reference_schema<E: Effects>(
+    fn register_reference_schema<E: Effects<'a>>(
         &self,
         schema: &Value,
         tag: &str,
@@ -1460,13 +1468,13 @@ impl<'a> Context<'a> {
     }
 }
 
-impl Apply<'_, '_> {
-    fn replay(&self, effect: Effect) -> Result<(), String> {
+impl<'a> Apply<'_, 'a> {
+    fn replay(&self, effect: Effect<'a>) -> Result<(), String> {
         match effect {
             Effect::Reference(reference, tag) => self.register_reference(&reference, &tag)?,
             Effect::Usage(reference, tag) => self.register_reference_usage(&reference, &tag),
             Effect::Schema(name, code, tag) => self.set_generated_schema(name, code, &tag),
-            Effect::Object(name, schema) => self.set_generated_object(&name, &schema),
+            Effect::Object(name, schema) => self.set_generated_object(&name, schema),
             Effect::Dependencies(name, dependencies) => {
                 self.set_generated_dependencies(&name, dependencies)
             }
@@ -1481,12 +1489,12 @@ impl Apply<'_, '_> {
         );
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
         self.state
             .generated_objects
             .borrow_mut()
             .entry(name.to_string())
-            .or_insert_with(|| schema.clone());
+            .or_insert_with(|| schema.into_owned());
     }
 
     fn set_generated_schema(&self, name: String, code: String, tag: &str) {
@@ -1960,7 +1968,7 @@ fn path_param_name(name: &str) -> String {
         .replace('#', "_")
 }
 /// Adds a string parameter for each `:name` in the path no parameter declares; returns their names.
-fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParameter>) -> Vec<String> {
+fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParameter<'_>>) -> Vec<String> {
     let names: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
     let mut missing = Vec::new();
     let bytes = path.as_bytes();
@@ -1988,7 +1996,7 @@ fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParamete
                 description: None,
                 zod_schema: "z.string()".into(),
                 body_object: None,
-                parameter_object: Some(crate::json!({"name":name,"required":true,"in":"path","schema":{"type":"string"}})),
+                parameter_object: Some(Cow::Owned(crate::json!({"name":name,"required":true,"in":"path","schema":{"type":"string"}}))),
                 parameter_sorting_enum_schema_name: None,
                 resolved_schema_type: None,
             });
