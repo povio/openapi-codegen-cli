@@ -34,7 +34,7 @@ export type NativeOutputFiles = {
 /**
  * Generates the output files natively: compile, render, name, trim, and (with `write`) write the
  * changed files, so rendered contents only reach JavaScript when they still need formatting.
- * Returns undefined when the options need the TypeScript renderer.
+ * Returns undefined when the native renderer could not render every file.
  */
 export function generateNativeOutputFiles(
   source: string,
@@ -45,12 +45,6 @@ export function generateNativeOutputFiles(
   if (options.standalone && options.importPath === "ts") {
     options = { ...options, importPath: "relative" };
   }
-  if (!supportsCompleteNativeRender(options)) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
-    return undefined;
-  }
   const result = generateNativeFiles(
     source,
     yaml,
@@ -58,9 +52,6 @@ export function generateNativeOutputFiles(
     JSON.stringify({ ...write, outputAbsolute: path.resolve(options.output) }),
   );
   if (!result.complete) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
     return undefined;
   }
   return {
@@ -76,15 +67,18 @@ export function generateFilesFromNativeOpenAPI(
   source: string,
   yaml: boolean,
   options: GenerateOptions,
-): GenerateFileData[] | undefined {
-  return generateNativeOutputFiles(source, yaml, options, {
+): GenerateFileData[] {
+  const output = generateNativeOutputFiles(source, yaml, options, {
     previous: null,
     salt: "",
     write: false,
     skipExistingCheck: true,
-  })?.changed;
+  });
+  if (!output) throw incompleteNativeRenderError();
+  return output.changed;
 }
 
-export function supportsCompleteNativeRender(options: GenerateOptions) {
-  return options.splitByTags && !options.inlineEndpoints && (options.workspaceContext?.length ?? 0) === 0;
+/** The error for a native render that did not produce every file. */
+export function incompleteNativeRenderError() {
+  return new Error("OpenAPI codegen could not render the selected options");
 }

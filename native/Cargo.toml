@@ -23,6 +23,7 @@ napi = { version = "3", default-features = false, features = ["napi8", "serde-js
 napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sonic-rs = "0.5"
 serde_yaml = "0.9"
 regex = "1"
 indexmap = { version = "2", features = ["serde"] }

@@ -7,15 +7,14 @@ use crate::json::{Map, Value};
 pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::error::Error>> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     if yaml {
-        let value: serde_yaml::Value = serde_yaml::from_str(source)?;
-        return Ok(crate::json::to_value(value)?);
+        return Ok(serde_yaml::from_str(source)?);
     }
     if source.len() >= PARALLEL_PARSE_MIN_BYTES
         && let Some(document) = parse_json_in_parallel(source)
     {
         return Ok(document);
     }
-    Ok(serde_json::from_str(source)?)
+    Ok(sonic_rs::from_str(source)?)
 }
 
 /// Below this, splitting the document costs more than it saves.
@@ -101,13 +100,20 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
             }
         }
     }
-    let parse = |range: &Range<usize>| serde_json::from_str::<Value>(&source[range.clone()]).ok();
+    let parse = |range: &Range<usize>| sonic_rs::from_str::<Value>(&source[range.clone()]).ok();
     let parsed: Vec<Option<Value>> =
         crate::render_pool::install(|| units.par_iter().map(parse).collect())
             .unwrap_or_else(|_| units.iter().map(parse).collect());
     let mut values = parsed.into_iter();
     let mut next = || values.next().flatten();
-    let key = |range: &Range<usize>| serde_json::from_str::<String>(&source[range.clone()]).ok();
+    let key = |range: &Range<usize>| {
+        let raw = &source[range.start + 1..range.end - 1];
+        if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
+            Some(raw.to_string())
+        } else {
+            serde_json::from_str::<String>(&source[range.clone()]).ok()
+        }
+    };
 
     let mut document = Map::with_capacity(root.len());
     for (entry, plan) in root.iter().zip(plans) {
@@ -118,7 +124,7 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                 for entry in &entries {
                     map.insert(key(&entry.key)?, next()?);
                 }
-                Value::Object(map)
+                Value::Object(Box::new(map))
             }
             Plan::Components(sections) => {
                 let mut components = Map::with_capacity(sections.len());
@@ -129,19 +135,19 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                             for entry in &entries {
                                 map.insert(key(&entry.key)?, next()?);
                             }
-                            Value::Object(map)
+                            Value::Object(Box::new(map))
                         }
                         None => next()?,
                     };
                     components.insert(key(&section_key)?, section);
                 }
-                Value::Object(components)
+                Value::Object(Box::new(components))
             }
         };
         // Like serde_json, a repeated key keeps its first position and takes the last value.
         document.insert(key(&entry.key)?, value);
     }
-    Some(Value::Object(document))
+    Some(Value::Object(Box::new(document)))
 }
 
 /// A `components` section: its raw key, its entries when it is an object, and its whole value.

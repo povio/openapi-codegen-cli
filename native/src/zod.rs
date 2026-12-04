@@ -64,6 +64,7 @@ pub struct ZodCompiler<'a> {
     extracted_enum_usage_tags: HashMap<String, Vec<String>>,
     circular_getters: HashSet<String>,
     runtime_tags: RuntimeTags,
+    frozen_runtime_tags: Option<HashMap<String, HashSet<String>>>,
 }
 
 impl<'a> ZodCompiler<'a> {
@@ -109,7 +110,14 @@ impl<'a> ZodCompiler<'a> {
             extracted_enum_usage_tags,
             circular_getters,
             runtime_tags,
+            frozen_runtime_tags: None,
         }
+    }
+
+    /// Snapshots `runtime_tags` once endpoint extraction finishes so parallel component
+    /// compilation reads an immutable map without `RwLock` contention across worker threads.
+    pub fn freeze_runtime_tags(&mut self) {
+        self.frozen_runtime_tags = Some(self.runtime_tags.read().unwrap().clone());
     }
 
     pub fn compile_components(&self) -> Result<Map<String, Value>, String> {
@@ -249,8 +257,8 @@ impl<'a> ZodCompiler<'a> {
             .collect()
     }
 
-    pub fn extracted_schema_objects(&self) -> Map<String, Value> {
-        self.extracted_enum_objects.clone()
+    pub fn take_extracted_schema_objects(&mut self) -> Map<String, Value> {
+        std::mem::take(&mut self.extracted_enum_objects)
     }
 
     pub fn extracted_schema_tags(&self) -> HashMap<String, String> {
@@ -305,7 +313,7 @@ impl<'a> ZodCompiler<'a> {
             Meta::default(),
             tag,
             Some(&reference),
-            &mut vec![reference.clone()],
+            &mut vec![reference.as_ref().to_string()],
         )?;
         Ok((name, code))
     }
@@ -754,7 +762,7 @@ impl<'a> ZodCompiler<'a> {
                             .and_then(|schema| schema.pointer(&format!("/properties/{required}")))
                     })
                     .cloned()
-                    .unwrap_or_else(|| Value::Object(Map::new()));
+                    .unwrap_or_else(|| Value::Object(Box::new(Map::new())));
                 properties.insert(required.clone(), found);
             }
             let required_schema = crate::json!({"type":"object","properties":properties,"required":standalone_required});
@@ -821,7 +829,21 @@ impl<'a> ZodCompiler<'a> {
             return tag.clone();
         }
         // Ownership depends on the union's cardinality, not on an allocated copy
-        // of that union. Runtime tags remain live as endpoint registration proceeds.
+        // of that union. Runtime tags remain live as endpoint registration proceeds,
+        // and are frozen to a lock-free map once component compilation starts.
+        if let Some(frozen) = &self.frozen_runtime_tags {
+            let mut tags = self
+                .resolver
+                .schema_tags
+                .get(reference)
+                .into_iter()
+                .flatten()
+                .chain(frozen.get(reference).into_iter().flatten());
+            return match tags.next() {
+                Some(tag) if tags.all(|other| other == tag) => tag.clone(),
+                _ => self.options.default_tag.clone(),
+            };
+        }
         let runtime_tags = self.runtime_tags.read().unwrap();
         let mut tags = self
             .resolver
@@ -1154,13 +1176,13 @@ fn capitalize(value: &str) -> String {
         .map(|first| first.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
 }
-fn autocorrect_ref(reference: &str) -> String {
+fn autocorrect_ref(reference: &str) -> Cow<'_, str> {
     if reference.starts_with("#/") {
-        reference.into()
+        Cow::Borrowed(reference)
     } else if let Some(rest) = reference.strip_prefix('#') {
-        format!("#/{rest}")
+        Cow::Owned(format!("#/{rest}"))
     } else {
-        reference.into()
+        Cow::Borrowed(reference)
     }
 }
 fn has_multiple_all_of(value: &Value) -> bool {
@@ -1354,7 +1376,7 @@ fn collect_extracted_enums(
         .map(|(code, (name, _))| {
             (
                 name.clone(),
-                Value::Object(candidates[code].schema_object.clone()),
+                Value::Object(Box::new(candidates[code].schema_object.clone())),
             )
         })
         .collect();
@@ -1741,9 +1763,12 @@ fn collect_schema_refs(value: &Value, refs: &mut HashSet<String>) {
     match value {
         Value::Object(object) => {
             if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-                refs.insert(autocorrect_ref(reference));
+                let reference = autocorrect_ref(reference);
+                if !refs.contains(reference.as_ref()) {
+                    refs.insert(reference.into_owned());
+                }
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !is_stray_array_keyword(object, key) {
                     collect_schema_refs(child, refs);
                 }
@@ -1763,10 +1788,10 @@ fn schema_reaches(schema: &Value, root: &str, resolver: &Resolver<'_>) -> bool {
         Value::Object(object) => {
             if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
                 let reference = autocorrect_ref(reference);
-                if reference == root
+                if reference.as_ref() == root
                     || resolver
                         .deep_dependencies
-                        .get(&reference)
+                        .get(reference.as_ref())
                         .is_some_and(|dependencies| dependencies.contains(root))
                 {
                     return true;

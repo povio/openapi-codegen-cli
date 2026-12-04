@@ -7,11 +7,10 @@ import { runGenerate } from "@/generators/run/generate.runner";
 
 const repoNodeModules = path.resolve(import.meta.dirname, "../../../node_modules");
 
-describe.each(["js", "native"])("formatting with the project's oxfmt config (%s)", (renderer) => {
+describe("formatting with the project's oxfmt config", () => {
   let project: string;
   let input: string;
   let output: string;
-  let previousNative: string | undefined;
 
   beforeEach(async () => {
     project = await mkdtemp(path.join(os.tmpdir(), "codegen-format-"));
@@ -33,13 +32,9 @@ describe.each(["js", "native"])("formatting with the project's oxfmt config (%s)
         },
       }),
     );
-    previousNative = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = renderer === "native" ? "1" : "0";
   });
 
   afterEach(async () => {
-    if (previousNative === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-    else process.env.OPENAPI_CODEGEN_NATIVE = previousNative;
     await rm(project, { recursive: true, force: true });
   });
 

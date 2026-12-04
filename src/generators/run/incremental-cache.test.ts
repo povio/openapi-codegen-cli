@@ -16,23 +16,18 @@ const document = (paths: string[]) => ({
   ),
 });
 
-describe.each(["js", "native"])("incremental generation (%s)", (renderer) => {
+describe("incremental generation", () => {
   let directory: string;
   let input: string;
   let output: string;
-  let previousNative: string | undefined;
 
   beforeEach(async () => {
     directory = await mkdtemp(path.join(os.tmpdir(), "codegen-incremental-"));
     input = path.join(directory, "schema.json");
     output = path.join(directory, "output");
-    previousNative = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = renderer === "native" ? "1" : "0";
   });
 
   afterEach(async () => {
-    if (previousNative === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-    else process.env.OPENAPI_CODEGEN_NATIVE = previousNative;
     await rm(directory, { recursive: true, force: true });
   });
 

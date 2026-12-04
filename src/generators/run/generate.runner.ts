@@ -9,8 +9,7 @@ import { removeStaleGeneratedFiles, writeGenerateFileData } from "@/generators/u
 import { Profiler } from "@/helpers/profile.helper";
 import { IncrementalCache } from "@/generators/run/incremental-cache";
 import { findProjectFormatter } from "@/generators/run/oxfmt-formatter";
-import { shouldUseNativeCodegen } from "@/native/native-bindings";
-import { generateNativeOutputFiles } from "@/native/generateFilesFromNativeOpenAPI";
+import { generateNativeOutputFiles, incompleteNativeRenderError } from "@/native/generateFilesFromNativeOpenAPI";
 
 type GenerateStats = {
   generatedFilesCount: number;
@@ -29,23 +28,7 @@ export async function runGenerate({
   profiler?: Profiler;
 }) {
   const config = profiler.runSync("config.resolve", () => resolveConfig({ fileConfig, params: params ?? {} }));
-  const useNative = shouldUseNativeCodegen();
-  const isJson = path.extname(new URL(config.input, "file://").pathname).toLowerCase() === ".json";
-  const useRawNativeInput = useNative && (isJson || typeof Bun === "undefined");
-  let nativeInput = useRawNativeInput
-    ? await getRawOpenApiSource(config.input, profiler)
-    : await getOpenApiSource(config.input, profiler);
-  if (useNative && !useRawNativeInput) {
-    const document = "document" in nativeInput ? nativeInput.document : undefined;
-    nativeInput = {
-      ...nativeInput,
-      source: profiler.runSync("openapi.serialize", () => JSON.stringify(document)),
-      yaml: false,
-    };
-  }
-  const openApiDoc =
-    "document" in nativeInput ? (nativeInput.document as OpenAPIV3.Document) : ({} as OpenAPIV3.Document);
-  const outputExists = fs.existsSync(config.output);
+  const source = await profiler.runAsync("openapi.read", () => readOpenApiSource(config.input));
   // A plugin's own formatter wins; otherwise format like the project's oxfmt / `bun fmt`.
   const projectFormatter =
     !formatGeneratedFile && config.format
@@ -53,96 +36,78 @@ export async function runGenerate({
       : undefined;
   const formatterId = formatGeneratedFile ? "custom" : (projectFormatter?.fingerprint ?? "");
   const cache = config.incremental ? new IncrementalCache(config.output, formatterId) : undefined;
+  // Checked before parsing or loading the native addon, so a warm run only reads and hashes.
   const cacheKey = cache
-    ? profiler.runSync("incremental.key", () =>
-        IncrementalCache.key([useNative ? "native" : "js", formatterId, JSON.stringify(config), nativeInput.source]),
-      )
+    ? profiler.runSync("incremental.key", () => IncrementalCache.key([formatterId, JSON.stringify(config), source]))
     : "";
   const unchangedStats = cache?.unchangedStats(cacheKey);
   if (unchangedStats) {
     return { skipped: true, config, stats: unchangedStats };
   }
 
-  const loadFormatter = async () =>
-    formatGeneratedFile ??
-    (projectFormatter ? await profiler.runAsync("format.load", () => projectFormatter.load()) : undefined);
+  const isJson = isJsonInput(config.input);
+  // Bun's YAML parser beats the native one; hand the native core JSON instead.
+  const nativeInput =
+    !isJson && typeof Bun !== "undefined"
+      ? {
+          source: profiler.runSync("openapi.serialize", () => JSON.stringify(Bun.YAML.parse(source))),
+          yaml: false,
+        }
+      : { source, yaml: !isJson };
+  const outputExists = fs.existsSync(config.output);
 
-  if (useNative) {
-    // Rendered files stay native: only names, hashes and files left to format come back.
-    const native = profiler.runSync("generate.total", () =>
-      generateNativeOutputFiles(nativeInput.source, nativeInput.yaml, config, {
-        previous: cache?.previousHashes() ?? null,
-        salt: formatterId,
-        write: !formatGeneratedFile && !projectFormatter,
-        skipExistingCheck: !outputExists,
-        useCache: !cache,
-      }),
-    );
-    if (native) {
-      const generated = native.names.map((fileName) => ({ fileName }));
-      if (config.clearOutput) {
-        profiler.runSync("files.removeStaleGenerated", () => {
-          removeStaleGeneratedFiles({ output: config.output, filesData: generated, options: config });
-        });
-      }
-      if (native.changed.length > 0) {
-        const formatter = await loadFormatter();
-        await profiler.runAsync("files.write", async () => {
-          await writeGenerateFileData(native.changed, {
-            formatGeneratedFile: formatter,
-            skipExistingCheck: !outputExists,
-          });
-        });
-      }
-      const stats = getGenerateStats(generated, config);
-      cache?.saveHashes(
-        cacheKey,
-        native.names.map((fileName, index) => [fileName, native.hashes[index]]),
-        stats,
-      );
-      return { skipped: false, config, stats };
-    }
-  }
-
-  const { generateCodeFromOpenAPIDoc } = await import("@/generators/generateCodeFromOpenAPIDoc");
-  const filesData = await profiler.runAsync("generate.total", async () =>
-    generateCodeFromOpenAPIDoc(openApiDoc, config, profiler, {
-      source: nativeInput.source,
-      yaml: nativeInput.yaml,
+  // Rendered files stay native: only names, hashes and files left to format come back.
+  const native = profiler.runSync("generate.total", () =>
+    generateNativeOutputFiles(nativeInput.source, nativeInput.yaml, config, {
+      previous: cache?.previousHashes() ?? null,
+      salt: formatterId,
+      write: !formatGeneratedFile && !projectFormatter,
+      skipExistingCheck: !outputExists,
+      useCache: !cache,
     }),
   );
-  if (config.clearOutput) {
+  if (!native) {
+    throw incompleteNativeRenderError();
+  }
+
+  const generated = native.names.map((fileName) => ({ fileName }));
+  if (config.clearOutput && outputExists) {
     profiler.runSync("files.removeStaleGenerated", () => {
-      removeStaleGeneratedFiles({ output: config.output, filesData, options: config });
+      removeStaleGeneratedFiles({ output: config.output, filesData: generated, options: config });
     });
   }
-  // Leave files alone whose generated content is unchanged, even if a formatter rewrote them since.
-  const changedFiles = cache ? profiler.runSync("incremental.diff", () => cache.changedFiles(filesData)) : filesData;
-  const formatter = changedFiles.length > 0 ? await loadFormatter() : formatGeneratedFile;
-  await profiler.runAsync("files.write", async () => {
-    await writeGenerateFileData(changedFiles, { formatGeneratedFile: formatter, skipExistingCheck: !outputExists });
-  });
-  const stats = getGenerateStats(filesData, config);
-  cache?.save(cacheKey, filesData, stats);
-
+  if (native.changed.length > 0) {
+    const formatter =
+      formatGeneratedFile ??
+      (projectFormatter ? await profiler.runAsync("format.load", () => projectFormatter.load()) : undefined);
+    await profiler.runAsync("files.write", async () => {
+      await writeGenerateFileData(native.changed, {
+        formatGeneratedFile: formatter,
+        skipExistingCheck: !outputExists,
+      });
+    });
+  }
+  const stats = getGenerateStats(generated, config);
+  cache?.saveHashes(
+    cacheKey,
+    native.names.map((fileName, index) => [fileName, native.hashes[index]]),
+    stats,
+  );
   return { skipped: false, config, stats };
 }
 
 export async function getOpenApiDoc(input: string, profiler = new Profiler(false)): Promise<OpenAPIV3.Document> {
-  return (await getOpenApiSource(input, profiler)).document;
-}
-
-async function getOpenApiSource(input: string, profiler = new Profiler(false)) {
-  const raw = await getRawOpenApiSource(input, profiler);
-  const { source } = raw;
-  const document = await profiler.runAsync("openapi.parse", () => parseOpenApiSource(input, source));
-  return { ...raw, document };
-}
-
-async function getRawOpenApiSource(input: string, profiler = new Profiler(false)) {
   const source = await profiler.runAsync("openapi.read", () => readOpenApiSource(input));
-  const extension = path.extname(new URL(input, "file://").pathname).toLowerCase();
-  return { source, yaml: extension !== ".json" };
+  return profiler.runAsync("openapi.parse", () => parseOpenApiSource(input, source));
+}
+
+/** Reads the OpenAPI document as text, with the format to hand the native core. */
+export async function getOpenApiSource(input: string) {
+  return { source: await readOpenApiSource(input), yaml: !isJsonInput(input) };
+}
+
+function isJsonInput(input: string) {
+  return path.extname(new URL(input, "file://").pathname).toLowerCase() === ".json";
 }
 
 async function readOpenApiSource(input: string) {
@@ -161,7 +126,7 @@ async function parseOpenApiSource(input: string, source: string): Promise<OpenAP
   try {
     return JSON.parse(source.charCodeAt(0) === 0xfeff ? source.slice(1) : source) as OpenAPIV3.Document;
   } catch (error) {
-    if (path.extname(new URL(input, "file://").pathname).toLowerCase() === ".json") {
+    if (isJsonInput(input)) {
       throw error;
     }
     if (typeof Bun !== "undefined") {

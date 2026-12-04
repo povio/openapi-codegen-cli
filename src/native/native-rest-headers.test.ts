@@ -3,10 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { parse, stringify } from "yaml";
+import { stringify } from "yaml";
 
 import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
-import { generateCodeFromOpenAPIDoc } from "@/generators/generateCodeFromOpenAPIDoc";
 
 import { generateFilesFromNativeOpenAPI } from "./generateFilesFromNativeOpenAPI";
 
@@ -101,12 +100,10 @@ describe("optional header parameters with restClient: 'native'", () => {
           lazySchemas,
           importPath: "relative" as const,
         };
-        const expected = generateCodeFromOpenAPIDoc(parse(text), options);
-        const actual = generateFilesFromNativeOpenAPI(text, true, options);
-        expect(actual).toEqual(expected);
-        expect(expected.find(({ fileName }) => fileName.endsWith(api))?.content).toContain("headers: {");
+        const files = generateFilesFromNativeOpenAPI(text, true, options);
+        expect(files.find(({ fileName }) => fileName.endsWith(api))?.content).toContain("headers: {");
 
-        const result = await typecheck(output, expected, check);
+        const result = await typecheck(output, files, check);
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
       } finally {
         await rm(output, { recursive: true, force: true });

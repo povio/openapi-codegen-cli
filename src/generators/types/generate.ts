@@ -1,6 +1,6 @@
 import { OpenAPIV3 } from "openapi-types";
 
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 
 import { Endpoint } from "./endpoint";
 

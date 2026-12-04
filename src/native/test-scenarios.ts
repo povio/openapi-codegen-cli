@@ -1,7 +1,10 @@
-import { DEFAULT_GENERATE_OPTIONS } from "../src/generators/const/options.const";
-import type { GenerateOptions } from "../src/generators/types/options";
+/** Test-only option scenarios and fixtures for exercising the native renderer across configurations. */
+import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
+import { resolveConfig } from "@/generators/core/resolveConfig";
+import type { GenerateOptions } from "@/generators/types/options";
+import { generateFilesFromNativeOpenAPI } from "@/native/generateFilesFromNativeOpenAPI";
 
-export type ParityScenario = { name: string; options: Partial<GenerateOptions>; invalid?: string };
+export type Scenario = { name: string; options: Partial<GenerateOptions>; invalid?: string };
 const layoutKeys = [
   "splitByTags",
   "tsNamespaces",
@@ -103,14 +106,7 @@ export const optionCases = {
   generateJsDoc: bool("generateJsDoc"),
 } satisfies Record<OptionKey, readonly Partial<GenerateOptions>[]>;
 
-export const lifecycleOptions = [
-  "input",
-  "output",
-  "clearOutput",
-  "incremental",
-  "format",
-] as const satisfies readonly LifecycleKey[];
-export const parityScenarios: ParityScenario[] = [];
+export const scenarios: Scenario[] = [];
 const layoutInvalidReason = (options: Partial<GenerateOptions>) => {
   if (options.modelsInCommon && options.modelsInModules)
     return "modelsInCommon and modelsInModules cannot both be enabled";
@@ -122,7 +118,7 @@ for (let bits = 0; bits < 1 << layoutKeys.length; bits++) {
     layoutKeys.map((key, bit) => [key, Boolean(bits & (1 << bit))]),
   ) as Partial<GenerateOptions>;
   const invalid = layoutInvalidReason(options);
-  parityScenarios.push({
+  scenarios.push({
     name: `layout-${bits.toString(2).padStart(layoutKeys.length, "0")}`,
     options,
     ...(invalid ? { invalid } : {}),
@@ -131,7 +127,7 @@ for (let bits = 0; bits < 1 << layoutKeys.length; bits++) {
 for (const [key, variants] of Object.entries(optionCases)) {
   for (const [index, variant] of variants.entries()) {
     for (const modelsInCommon of [false, true]) {
-      parityScenarios.push({
+      scenarios.push({
         name: `option-${key}-${index}-${modelsInCommon ? "common" : "local"}`,
         options: { tsNamespaces: true, modelsInCommon, ...variant },
       });
@@ -142,7 +138,7 @@ for (const [key, variants] of Object.entries(optionCases)) {
 for (const restClient of ["axios", "native"] as const)
   for (const importPath of ["ts", "relative", "absolute"] as const)
     for (const standalone of [false, true]) {
-      parityScenarios.push({
+      scenarios.push({
         name: `transport-${restClient}-${importPath}-${standalone}`,
         options: { modelsInCommon: true, restClient, importPath, standalone, axiosRequestConfig: true },
       });
@@ -151,8 +147,32 @@ for (const restClient of ["axios", "native"] as const)
 for (const splitByTags of [false, true])
   for (const modelsInModules of [false, true])
     for (const lazySchemas of [false, true]) {
-      parityScenarios.push({
+      scenarios.push({
         name: `readonly-${splitByTags ? "split" : "unsplit"}-${modelsInModules ? "modules" : "default"}-${lazySchemas ? "lazy" : "eager"}`,
         options: { tsNamespaces: true, allReadonly: true, splitByTags, modelsInModules, lazySchemas },
       });
     }
+
+/** Renders a YAML source with the scenario's options. Invalid configurations come back as `rejected`. */
+export function renderScenario(source: string, scenario: Scenario) {
+  let options: GenerateOptions;
+  try {
+    options = resolveConfig({
+      fileConfig: {
+        input: "fixture",
+        output: "generated",
+        acl: false,
+        restClientImportPath: "@test/rest",
+        ...scenario.options,
+      },
+      params: {},
+    });
+  } catch (error) {
+    if (scenario.invalid && error instanceof Error && error.message === scenario.invalid) {
+      return { files: [], route: "rejected" as const };
+    }
+    throw error;
+  }
+  if (scenario.invalid) throw new Error(`Invalid configuration was accepted: ${scenario.name}`);
+  return { files: generateFilesFromNativeOpenAPI(source, true, options), route: "native" as const };
+}
