@@ -2,7 +2,7 @@
 import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
 import { resolveConfig } from "@/generators/core/resolveConfig";
 import type { GenerateOptions } from "@/generators/types/options";
-import { generateFilesFromNativeOpenAPI, supportsCompleteNativeRender } from "@/native/generateFilesFromNativeOpenAPI";
+import { generateFilesFromNativeOpenAPI } from "@/native/generateFilesFromNativeOpenAPI";
 
 export type Scenario = { name: string; options: Partial<GenerateOptions>; invalid?: string };
 const layoutKeys = [
@@ -153,10 +153,7 @@ for (const splitByTags of [false, true])
       });
     }
 
-/**
- * Renders a YAML source with the scenario's options. Invalid configurations come back as
- * `rejected`, and options the native renderer does not support as `unsupported`.
- */
+/** Renders a YAML source with the scenario's options. Invalid configurations come back as `rejected`. */
 export function renderScenario(source: string, scenario: Scenario) {
   let options: GenerateOptions;
   try {
@@ -177,6 +174,5 @@ export function renderScenario(source: string, scenario: Scenario) {
     throw error;
   }
   if (scenario.invalid) throw new Error(`Invalid configuration was accepted: ${scenario.name}`);
-  if (!supportsCompleteNativeRender(options)) return { files: [], route: "unsupported" as const };
   return { files: generateFilesFromNativeOpenAPI(source, true, options), route: "native" as const };
 }

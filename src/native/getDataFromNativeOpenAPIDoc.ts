@@ -27,6 +27,7 @@ type NativeData = {
   renderedShared: Record<string, string>;
   renderedComplete: boolean;
   renderedTags: string[];
+  validationErrors: ValidationError[];
   document: OpenAPIV3.Document | null;
 };
 
@@ -40,8 +41,8 @@ export class NativeSchemaResolver {
   readonly options: GenerateOptions;
   readonly openApiDoc: OpenAPIV3.Document;
   readonly dependencyGraph: DependencyGraph;
-  /** The native compiler does not report OpenAPI validation errors. */
-  readonly validationErrors: ValidationError[] = [];
+  /** Problems with the document, reported by `check`. */
+  readonly validationErrors: ValidationError[];
 
   private readonly refByName: Map<string, string>;
   private readonly nameByRef: Map<string, string>;
@@ -56,6 +57,7 @@ export class NativeSchemaResolver {
   ) {
     this.openApiDoc = openApiDoc;
     this.options = options;
+    this.validationErrors = nativeData.validationErrors ?? [];
     this.refByName = new Map(Object.entries(nativeData.schemaRefs));
     for (const name of Object.keys(nativeData.generatedObjects)) {
       if (!this.refByName.has(name)) this.refByName.set(name, `#/x-native-schemas/${encodeURIComponent(name)}`);

@@ -9,7 +9,7 @@ import { removeStaleGeneratedFiles, writeGenerateFileData } from "@/generators/u
 import { Profiler } from "@/helpers/profile.helper";
 import { IncrementalCache } from "@/generators/run/incremental-cache";
 import { findProjectFormatter } from "@/generators/run/oxfmt-formatter";
-import { generateNativeOutputFiles, unsupportedNativeOptionsError } from "@/native/generateFilesFromNativeOpenAPI";
+import { generateNativeOutputFiles, incompleteNativeRenderError } from "@/native/generateFilesFromNativeOpenAPI";
 
 type GenerateStats = {
   generatedFilesCount: number;
@@ -67,7 +67,7 @@ export async function runGenerate({
     }),
   );
   if (!native) {
-    throw unsupportedNativeOptionsError(config);
+    throw incompleteNativeRenderError();
   }
 
   const generated = native.names.map((fileName) => ({ fileName }));

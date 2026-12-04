@@ -7,21 +7,13 @@ import { describe, expect, test } from "vitest";
 import { renderScenario, scenarios } from "./test-scenarios";
 
 const layouts = scenarios.filter(({ name, invalid }) => name.startsWith("layout-") && !invalid);
-const supportedLayouts = layouts.filter(({ options }) => options.splitByTags);
 
 describe("generated model runtime across valid layouts", () => {
   test("covers all 72 valid layout combinations", () => {
     expect(layouts).toHaveLength(72);
   });
 
-  test("reports unsplit layouts as unsupported", async () => {
-    const source = await readFile("test/petstore.yaml", "utf8");
-    for (const scenario of layouts.filter(({ options }) => !options.splitByTags)) {
-      expect(renderScenario(source, scenario).route).toBe("unsupported");
-    }
-  });
-
-  test.each(supportedLayouts)("loads and validates models for $name", async (scenario) => {
+  test.each(layouts)("loads and validates models for $name", async (scenario) => {
     const source = await readFile("test/petstore.yaml", "utf8");
     const generated = renderScenario(source, {
       ...scenario,

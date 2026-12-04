@@ -26,9 +26,6 @@ pub fn render_model_proxies(
 ) -> Map<String, Value> {
     let started = std::time::Instant::now();
     let mut rendered = Map::new();
-    if !options.split_by_tags {
-        return rendered;
-    }
     if !options.models_in_common {
         return render_local_models(
             document,
@@ -2190,9 +2187,6 @@ pub fn render_endpoints(
     options: &GenerateOptions,
 ) -> Map<String, Value> {
     let mut rendered = Map::new();
-    if !options.split_by_tags {
-        return rendered;
-    }
     let mut by_tag: IndexMap<String, Vec<&Endpoint>> = IndexMap::default();
     for endpoint in endpoints {
         let tag = endpoint.tag_or(&options.default_tag);
@@ -2218,12 +2212,14 @@ pub fn render_endpoints(
     rendered
 }
 
-fn should_inline_endpoints(tag: &str, options: &GenerateOptions) -> bool {
+/// `shouldInlineEndpointsForTag`: whether `tag`'s endpoints are rendered into its queries module
+/// rather than a separate endpoints module.
+pub(crate) fn should_inline_endpoints(tag: &str, options: &GenerateOptions) -> bool {
     options.inline_endpoints
         && !options
             .inline_endpoints_exclude_modules
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(tag))
+            .any(|name| crate::resolver::format_tag(name).to_lowercase() == tag.to_lowercase())
 }
 
 fn uses_native_rest_client(options: &GenerateOptions) -> bool {
@@ -2269,50 +2265,16 @@ fn render_endpoint_module(
             "import { type AxiosRequestConfig } from \"axios\";".into()
         });
     }
-    let parse_schemas: Vec<&str> = endpoints
-        .iter()
-        .flat_map(|endpoint| {
-            endpoint.parameters.iter()
-                .filter(|parameter| {
-                    !matches!(parameter.kind, ParameterKind::Path | ParameterKind::Header)
-                })
-                .map(|parameter| {
-                    parameter
-                        .parameter_sorting_enum_schema_name
-                        .as_deref()
-                        .unwrap_or(&parameter.zod_schema)
-                })
-        })
-        .collect();
-    let response_schemas = endpoints
-        .iter()
-        .map(|endpoint| endpoint.response.as_str());
-    let used_schemas: Vec<&str> = response_schemas
-        .chain(
-            options
-                .parse_request_params
-                .then_some(parse_schemas.iter().copied())
-                .into_iter()
-                .flatten(),
-        )
-        .collect();
+    let (used_schemas, has_parse) = endpoint_runtime_schemas(endpoints, options);
     if used_schemas.iter().any(|schema| !is_named_schema(schema)) {
         lines.push("import { z } from \"zod\";".into());
     }
-    if options.parse_request_params && !parse_schemas.is_empty() {
+    if has_parse {
         lines.push(format!(
             "import {{ ZodExtended }} from \"{}\";",
             options.zod_import_path
         ));
     }
-    let has_named_models = used_schemas.iter().any(|schema| is_named_schema(schema))
-        || endpoints
-            .iter()
-            .flat_map(|endpoint| {
-                endpoint.parameters.iter()
-            })
-            .map(|parameter| parameter.zod_schema.as_str())
-            .any(is_named_schema);
     let model_config = options.configs.get("models");
     let model_namespace = format!(
         "{}{}",
@@ -2321,81 +2283,7 @@ fn render_endpoint_module(
             .map(|config| config.namespace_suffix.as_str())
             .unwrap_or("Models")
     );
-    if has_named_models {
-        let suffix = model_config
-            .map(|config| config.output_file_name_suffix.as_str())
-            .unwrap_or("models");
-        let local_tag = decapitalize(tag);
-        if options.ts_namespaces {
-            lines.push(format!(
-                "import {{ {model_namespace} }} from \"./{local_tag}.{suffix}\";"
-            ));
-        } else {
-            let mut imports: IndexMap<String, Vec<String>> = IndexMap::default();
-            for schema in &used_schemas {
-                if is_named_schema(schema) {
-                    let schema = base_schema_name(schema);
-                    // Like JavaScript, shared models are imported through the module's own proxy.
-                    let owner = if options.models_in_modules || options.models_in_common {
-                        tag
-                    } else {
-                        schema_owners
-                            .get(schema)
-                            .and_then(Value::as_str)
-                            .unwrap_or(tag)
-                    };
-                    let bindings = imports.entry(owner.to_string()).or_default();
-                    if !bindings.iter().any(|binding| binding == schema) {
-                        bindings.push(schema.to_string());
-                    }
-                }
-            }
-            for endpoint in endpoints {
-                for schema in endpoint.parameters.iter()
-                    .map(|parameter| parameter.zod_schema.as_str())
-                    .filter(|schema| is_named_schema(schema))
-                {
-                    let name = remove_suffix(schema, &options.schema_suffix);
-                    let owner = if options.models_in_modules || options.models_in_common {
-                        tag
-                    } else {
-                        schema_owners
-                            .get(schema)
-                            .and_then(Value::as_str)
-                            .unwrap_or(tag)
-                    };
-                    let binding = format!("type {name}");
-                    let bindings = imports.entry(owner.to_string()).or_default();
-                    if !bindings.contains(&binding) {
-                        bindings.push(binding);
-                    }
-                }
-            }
-            for (owner, bindings) in imports {
-                let owner_tag = decapitalize(&owner);
-                let path = if owner == tag {
-                    format!("./{owner_tag}.{suffix}")
-                } else {
-                    format!("{}{owner_tag}/{owner_tag}.{suffix}", import_root(options))
-                };
-                if bindings.iter().all(|binding| binding.starts_with("type ")) {
-                    lines.push(format!(
-                        "import type {{ {} }} from \"{path}\";",
-                        bindings
-                            .iter()
-                            .map(|binding| binding.trim_start_matches("type "))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                } else {
-                    lines.push(format!(
-                        "import {{ {} }} from \"{path}\";",
-                        bindings.join(", ")
-                    ));
-                }
-            }
-        }
-    }
+    push_model_imports(&mut lines, tag, &used_schemas, endpoints, schema_owners, options);
     lines.push(String::new());
     if options.ts_namespaces {
         let namespace_suffix = options
@@ -2413,7 +2301,6 @@ fn render_endpoint_module(
         render_endpoint(
             &mut lines,
             endpoint,
-            tag,
             schemas,
             options,
             if options.ts_namespaces {
@@ -2440,6 +2327,191 @@ fn render_endpoint_module(
     )
 }
 
+/// `getModelsImports` for an endpoints or queries module: `value_schemas` are used at runtime and the
+/// endpoints' named parameter schemas as types. A namespaced module imports its own models namespace
+/// (references to other owners are resolved later by `resolve_model_namespace_owners`).
+fn push_model_imports(
+    lines: &mut Vec<String>,
+    tag: &str,
+    value_schemas: &[&str],
+    endpoints: &[&Endpoint],
+    schema_owners: &Map<String, Value>,
+    options: &GenerateOptions,
+) {
+    let has_named_models = value_schemas.iter().any(|schema| is_named_schema(schema))
+        || endpoints
+            .iter()
+            .flat_map(|endpoint| endpoint.parameters.iter())
+            .map(|parameter| parameter.zod_schema.as_str())
+            .any(is_named_schema);
+    if !has_named_models {
+        return;
+    }
+    let model_config = options.configs.get("models");
+    let suffix = model_config
+        .map(|config| config.output_file_name_suffix.as_str())
+        .unwrap_or("models");
+    let local_tag = decapitalize(tag);
+    if options.ts_namespaces {
+        let model_namespace = format!(
+            "{}{}",
+            capitalize(tag),
+            model_config
+                .map(|config| config.namespace_suffix.as_str())
+                .unwrap_or("Models")
+        );
+        lines.push(format!(
+            "import {{ {model_namespace} }} from \"./{local_tag}.{suffix}\";"
+        ));
+        return;
+    }
+    // Like JavaScript, shared models are imported through the module's own proxy.
+    let owner_of = |schema: &str| -> String {
+        if options.models_in_modules || options.models_in_common {
+            tag.to_string()
+        } else {
+            schema_owners
+                .get(schema)
+                .and_then(Value::as_str)
+                .unwrap_or(tag)
+                .to_string()
+        }
+    };
+    let mut imports: IndexMap<String, Vec<String>> = IndexMap::default();
+    for schema in value_schemas.iter().filter(|schema| is_named_schema(schema)) {
+        let schema = base_schema_name(schema);
+        let bindings = imports.entry(owner_of(schema)).or_default();
+        if !bindings.iter().any(|binding| binding == schema) {
+            bindings.push(schema.to_string());
+        }
+    }
+    for schema in endpoints
+        .iter()
+        .flat_map(|endpoint| endpoint.parameters.iter())
+        .map(|parameter| parameter.zod_schema.as_str())
+        .filter(|schema| is_named_schema(schema))
+    {
+        let binding = format!("type {}", remove_suffix(schema, &options.schema_suffix));
+        let bindings = imports.entry(owner_of(schema)).or_default();
+        if !bindings.contains(&binding) {
+            bindings.push(binding);
+        }
+    }
+    for (owner, bindings) in imports {
+        let owner_tag = decapitalize(&owner);
+        let path = if owner == tag {
+            format!("./{owner_tag}.{suffix}")
+        } else {
+            format!("{}{owner_tag}/{owner_tag}.{suffix}", import_root(options))
+        };
+        if bindings.iter().all(|binding| binding.starts_with("type ")) {
+            lines.push(format!(
+                "import type {{ {} }} from \"{path}\";",
+                bindings
+                    .iter()
+                    .map(|binding| binding.trim_start_matches("type "))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "import {{ {} }} from \"{path}\";",
+                bindings.join(", ")
+            ));
+        }
+    }
+}
+
+/// The schemas an endpoint function uses at runtime: responses, and with `parseRequestParams` the
+/// parsed (non-path, non-header) parameter schemas, unique in first-use order.
+fn endpoint_runtime_schemas<'e>(endpoints: &[&'e Endpoint], options: &GenerateOptions) -> (Vec<&'e str>, bool) {
+    let parse_schemas: Vec<&str> = endpoints
+        .iter()
+        .flat_map(|endpoint| {
+            endpoint
+                .parameters
+                .iter()
+                .filter(|parameter| !matches!(parameter.kind, ParameterKind::Path | ParameterKind::Header))
+                .map(|parameter| {
+                    parameter
+                        .parameter_sorting_enum_schema_name
+                        .as_deref()
+                        .unwrap_or(&parameter.zod_schema)
+                })
+        })
+        .collect();
+    let has_parse = options.parse_request_params && !parse_schemas.is_empty();
+    let mut used: Vec<&str> = Vec::new();
+    for schema in endpoints
+        .iter()
+        .map(|endpoint| endpoint.response.as_str())
+        .chain(options.parse_request_params.then_some(parse_schemas).into_iter().flatten())
+    {
+        if !used.contains(&schema) {
+            used.push(schema);
+        }
+    }
+    (used, has_parse)
+}
+
+/// `renderInlineEndpoints`: module-private endpoint functions for a queries module whose tag inlines
+/// its endpoints instead of importing them from an endpoints module.
+fn render_inline_endpoints(
+    lines: &mut Vec<String>,
+    endpoints: &[&Endpoint],
+    schemas: &Map<String, Value>,
+    options: &GenerateOptions,
+    model_namespace: &str,
+) {
+    for endpoint in endpoints {
+        let method = endpoint.method.as_str();
+        let params = function_params(endpoint, options, model_namespace);
+        let rendered_params = render_param_list(&params);
+        let request_config = options.axios_request_config || method == "get";
+        let config_param = if request_config {
+            format!(
+                "{}config?: {} & {{ allowInvalidResponseData?: boolean }}",
+                if rendered_params.is_empty() { "" } else { ", " },
+                request_config_type(options)
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "const {} = ({rendered_params}{config_param}) => {{",
+            endpoint_name(&endpoint.operation_name)
+        ));
+        lines.push(format!("  return AppRestClient.{method}("));
+        lines.push(format!(
+            "    {{ resSchema: {} }},",
+            imported_schema(&endpoint.response, model_namespace)
+        ));
+        lines.push(format!("    `{}`,", render_path(&endpoint.path)));
+        let config = endpoint_config(
+            endpoint,
+            schemas,
+            options,
+            model_namespace,
+            request_config,
+            &INLINE_ENDPOINT_INDENT,
+        );
+        if let Some(body) = params.iter().find(|param| param.kind == ParameterKind::Body) {
+            let value = if options.parse_request_params {
+                render_param_parse(body.source, &body.name, schemas, options, model_namespace)
+            } else {
+                body.name.clone()
+            };
+            lines.push(format!("    {value},"));
+        } else if method != "get" && !config.is_empty() {
+            lines.push("    undefined,".into());
+        }
+        lines.push(format!("    {config}"));
+        lines.push("  );".into());
+        lines.push("};".into());
+        lines.push(String::new());
+    }
+}
+
 #[derive(Clone)]
 struct FunctionParam<'a> {
     source: &'a EndpointParameter,
@@ -2452,7 +2524,6 @@ struct FunctionParam<'a> {
 fn render_endpoint(
     lines: &mut Vec<String>,
     endpoint: &Endpoint,
-    tag: &str,
     schemas: &Map<String, Value>,
     options: &GenerateOptions,
     model_namespace: &str,
@@ -2494,11 +2565,11 @@ fn render_endpoint(
     let body = params.iter().find(|param| param.kind == ParameterKind::Body);
     let config = endpoint_config(
         endpoint,
-        tag,
         schemas,
         options,
         model_namespace,
         request_config,
+        &ENDPOINT_MODULE_INDENT,
     );
     if let Some(body) = body {
         let value = if options.parse_request_params {
@@ -2624,13 +2695,28 @@ fn primitive_parameter_type(parameter: &EndpointParameter) -> String {
     }
 }
 
+/// Indentation of a request config object: where its lines start, and one nesting level.
+struct ConfigIndent {
+    base: &'static str,
+    step: &'static str,
+}
+
+const ENDPOINT_MODULE_INDENT: ConfigIndent = ConfigIndent {
+    base: "        ",
+    step: "    ",
+};
+const INLINE_ENDPOINT_INDENT: ConfigIndent = ConfigIndent {
+    base: "    ",
+    step: "  ",
+};
+
 fn endpoint_config(
     endpoint: &Endpoint,
-    _tag: &str,
     schemas: &Map<String, Value>,
     options: &GenerateOptions,
     model_namespace: &str,
     request_config: bool,
+    indent: &ConfigIndent,
 ) -> String {
     let query: Vec<&EndpointParameter> = endpoint
         .parameters
@@ -2656,12 +2742,13 @@ fn endpoint_config(
             String::new()
         };
     }
+    let step = indent.step;
     let mut lines = vec!["{".to_string()];
     if request_config {
-        lines.push("    ...config,".into());
+        lines.push(format!("{step}...config,"));
     }
     if !query.is_empty() {
-        lines.push("    params: {".into());
+        lines.push(format!("{step}params: {{"));
         for param in query {
             let raw_name = param.name.as_str();
             let property = if valid_property_name(raw_name) {
@@ -2675,32 +2762,32 @@ fn endpoint_config(
             } else {
                 variable
             };
-            lines.push(format!("        {property}: {value},"));
+            lines.push(format!("{step}{step}{property}: {value},"));
         }
-        lines.push("    },".into());
+        lines.push(format!("{step}}},"));
     }
     if has_headers {
-        lines.push("    headers: {".into());
+        lines.push(format!("{step}headers: {{"));
         if request_format != "application/json" {
-            lines.push(format!("        'Content-Type': '{request_format}',"));
+            lines.push(format!("{step}{step}'Content-Type': '{request_format}',"));
         }
         if let Some(format) = response_format.filter(|format| *format != "application/json") {
-            lines.push(format!("        'Accept': '{format}',"));
+            lines.push(format!("{step}{step}'Accept': '{format}',"));
         }
         for param in headers {
             let name = param.name.as_str();
-            lines.push(format!("        '{name}': {},", variable_name(name)));
+            lines.push(format!("{step}{step}'{name}': {},", variable_name(name)));
         }
-        lines.push("    },".into());
+        lines.push(format!("{step}}},"));
     }
     if blob {
-        lines.push("    responseType: \"blob\",".into());
+        lines.push(format!("{step}responseType: \"blob\","));
     }
     if download {
-        lines.push("    rawResponse: true,".into());
+        lines.push(format!("{step}rawResponse: true,"));
     }
     lines.push("}".into());
-    lines.join("\n        ")
+    lines.join(&format!("\n{}", indent.base))
 }
 
 fn render_param_parse(
@@ -2863,13 +2950,11 @@ fn render_path(path: &str) -> String {
 pub fn render_queries(
     endpoints: &[Endpoint],
     document: &Value,
+    schemas: &Map<String, Value>,
     schema_owners: &Map<String, Value>,
     options: &GenerateOptions,
 ) -> Map<String, Value> {
     let mut rendered = Map::new();
-    if !options.split_by_tags || options.inline_endpoints || !options.workspace_context.is_empty() {
-        return rendered;
-    }
     let annotated = with_cursor_pagination(endpoints, document, options);
     let endpoints: Vec<&Endpoint> = match &annotated {
         Some(annotated) => annotated.iter().map(|endpoint| endpoint.as_ref()).collect(),
@@ -2890,6 +2975,7 @@ pub fn render_queries(
                 Value::String(render_query_module(
                     tag,
                     tag_endpoints,
+                    schemas,
                     schema_owners,
                     &model_owners,
                     options,
@@ -2907,9 +2993,6 @@ pub fn render_acl(
     options: &GenerateOptions,
 ) -> Map<String, Value> {
     let mut rendered = Map::new();
-    if !options.split_by_tags || !options.workspace_context.is_empty() {
-        return rendered;
-    }
     let mut by_tag: IndexMap<String, Vec<&Endpoint>> = IndexMap::default();
     for endpoint in endpoints {
         if !endpoint.has_acl()
@@ -2935,9 +3018,6 @@ pub fn render_acl(
 
 pub fn render_shared(endpoints: &[Endpoint], options: &GenerateOptions) -> Map<String, Value> {
     let mut rendered = Map::new();
-    if !options.split_by_tags || !options.workspace_context.is_empty() {
-        return rendered;
-    }
     rendered.insert(
         "queryModules".into(),
         Value::String(render_query_modules(endpoints, options)),
@@ -3214,6 +3294,12 @@ fn render_acl_module(
     } else {
         "import { type AbilityTuple } from \"@casl/ability\";".into()
     });
+    if endpoints
+        .iter()
+        .any(|endpoint| !workspace_condition_names(endpoint, options).is_empty())
+    {
+        lines.push(format!("import {{ useWorkspaceContext }} from \"{CONFIG_IMPORT_PATH}\";"));
+    }
     if has_models {
         if options.ts_namespaces {
             lines.push(format!(
@@ -3408,11 +3494,105 @@ fn render_ability(
         format!("\"{subject}\"")
     };
     lines.push(format!("] as AbilityTuple<\"{action}\", {subject_types}>;"));
+    render_workspace_acl_hook(lines, endpoint, &ability_name, &conditions, models_namespace, options);
+}
+
+const CONFIG_IMPORT_PATH: &str = "@povio/openapi-codegen-cli/config";
+
+/// `getWorkspaceConditionNames`: the ACL condition names the workspace context can provide.
+fn workspace_condition_names<'e>(endpoint: &'e Endpoint, options: &GenerateOptions) -> Vec<&'e str> {
+    if options.workspace_context.is_empty() {
+        return Vec::new();
+    }
+    let mut conditions: Vec<&AclCondition> = endpoint.acl_conditions().collect();
+    conditions.sort_by(|left, right| left.name.cmp(&right.name));
+    conditions
+        .into_iter()
+        .map(|condition| condition.name.as_str())
+        .filter(|name| options.workspace_context.iter().any(|context| context == name))
+        .collect()
+}
+
+/// `renderWorkspaceAclHook`: a `use{Ability}` hook that fills the conditions the workspace context
+/// provides.
+fn render_workspace_acl_hook(
+    lines: &mut Vec<String>,
+    endpoint: &Endpoint,
+    ability_name: &str,
+    conditions: &[&AclCondition],
+    models_namespace: &str,
+    options: &GenerateOptions,
+) {
+    let names = workspace_condition_names(endpoint, options);
+    if names.is_empty() {
+        return;
+    }
+    let is_workspace = |condition: &AclCondition| names.contains(&condition.name.as_str());
+    let object_required = conditions
+        .iter()
+        .any(|condition| condition.required.unwrap_or(false) && !is_workspace(condition));
+    let object_params = conditions
+        .iter()
+        .map(|condition| {
+            let optional = if condition.required.unwrap_or(false) && !is_workspace(condition) {
+                ""
+            } else {
+                "?"
+            };
+            format!(
+                "{}{optional}: {}, ",
+                condition.name,
+                condition_type(condition, models_namespace, options)
+            )
+        })
+        .collect::<String>();
+    let context_type = conditions
+        .iter()
+        .filter(|condition| is_workspace(condition))
+        .map(|condition| {
+            format!(
+                "{}?: {}",
+                condition.name,
+                condition_type(condition, models_namespace, options)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let bindings = names
+        .iter()
+        .map(|name| format!("{name}: {name}Workspace"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(String::new());
+    lines.push(format!("export const use{} = (", capitalize(ability_name)));
+    lines.push(format!(
+        "  object{}: {{ {object_params} }} ",
+        if object_required { "" } else { "?" }
+    ));
+    lines.push(") => {".into());
+    lines.push(format!(
+        "  const {{ {bindings} }} = useWorkspaceContext<{{ {context_type} }}>();"
+    ));
+    for name in &names {
+        let resolved = format!("normalize{}", capitalize(name));
+        lines.push(format!("  const {resolved} = object?.{name} ?? {name}Workspace;"));
+        lines.push(format!("  if (!{resolved}) {{"));
+        lines.push(format!("    throw Error(`{} not provided`);", capitalize(name)));
+        lines.push("  }".into());
+    }
+    let overrides = names
+        .iter()
+        .map(|name| format!("{name}: normalize{}", capitalize(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(format!("  return {ability_name}({{ ...object, {overrides} }});"));
+    lines.push("};".into());
 }
 
 fn render_query_module(
     tag: &str,
     endpoints: &[&Endpoint],
+    schemas: &Map<String, Value>,
     schema_owners: &Map<String, Value>,
     model_owners: &ModelOwners,
     options: &GenerateOptions,
@@ -3441,6 +3621,12 @@ fn render_query_module(
     let api_namespace = format!("{}{}", capitalize(tag), api_suffix);
     let query_namespace = format!("{}{}", capitalize(tag), query_suffix);
     let acl_namespace = format!("{}{}", capitalize(tag), acl_suffix);
+    let inline = should_inline_endpoints(tag, options);
+    let api_prefix = if options.ts_namespaces && !inline {
+        format!("{api_namespace}.")
+    } else {
+        String::new()
+    };
     let infinite: Vec<&Endpoint> = endpoints
         .iter()
         .copied()
@@ -3491,10 +3677,24 @@ fn render_query_module(
             "import { type AxiosRequestConfig } from \"axios\";".to_string()
         });
     }
-    if uses_native_rest_client(options) && has_media_upload {
+    if inline || (uses_native_rest_client(options) && has_media_upload) {
         lines.push(format!(
             "import {{ AppRestClient }} from \"{}\";",
             rest_client_import_path(options)
+        ));
+    }
+    let (runtime_schemas, has_parse) = if inline {
+        endpoint_runtime_schemas(endpoints, options)
+    } else {
+        (Vec::new(), false)
+    };
+    if runtime_schemas.iter().any(|schema| !is_named_schema(schema)) {
+        lines.push("import { z } from \"zod\";".into());
+    }
+    if has_parse {
+        lines.push(format!(
+            "import {{ ZodExtended }} from \"{}\";",
+            options.zod_import_path
         ));
     }
     let mut query_imports = Vec::new();
@@ -3581,84 +3781,40 @@ fn render_query_module(
     ));
     if endpoints
         .iter()
-        .flat_map(|endpoint| {
-            endpoint.parameters.iter()
-        })
-        .map(|param| param.zod_schema.as_str())
-        .any(is_named_schema)
+        .any(|endpoint| !workspace_param_names(endpoint, options).is_empty())
     {
+        lines.push(format!("import {{ useWorkspaceContext }} from \"{CONFIG_IMPORT_PATH}\";"));
+    }
+    push_model_imports(&mut lines, tag, &runtime_schemas, endpoints, schema_owners, options);
+    if !inline {
         if options.ts_namespaces {
             lines.push(format!(
-                "import {{ {models_namespace} }} from \"./{}.{}\";",
+                "import {{ {api_namespace} }} from \"./{}.{}\";",
                 decapitalize(tag),
-                output_suffix(options, "models", "models")
+                output_suffix(options, "endpoints", "api")
             ));
         } else {
-            let mut imports: IndexMap<String, Vec<String>> = IndexMap::default();
-            for endpoint in endpoints {
-                for schema in endpoint.parameters.iter()
-                    .map(|parameter| parameter.zod_schema.as_str())
-                    .filter(|schema| is_named_schema(schema))
-                {
-                    let name = remove_suffix(&schema, &options.schema_suffix);
-                    let owner = if options.models_in_modules || options.models_in_common {
-                        tag
-                    } else {
-                        schema_owners
-                            .get(schema)
-                            .and_then(Value::as_str)
-                            .unwrap_or(tag)
-                    };
-                    let names = imports.entry(owner.to_string()).or_default();
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-            for (owner, names) in imports {
-                let owner_tag = decapitalize(&owner);
-                let path = if owner == tag {
-                    format!(
-                        "./{owner_tag}.{}",
-                        output_suffix(options, "models", "models")
-                    )
-                } else {
-                    format!(
-                        "{}{owner_tag}/{owner_tag}.{}",
-                        import_root(options),
-                        output_suffix(options, "models", "models")
-                    )
-                };
-                lines.push(format!(
-                    "import type {{ {} }} from \"{path}\";",
-                    names.join(", ")
-                ));
-            }
+            let operations = endpoints
+                .iter()
+                .map(|endpoint| {
+                    endpoint_name(&endpoint.operation_name)
+                })
+                .collect::<Vec<_>>();
+            lines.push(format!(
+                "import {{ {} }} from \"./{}.{}\";",
+                operations.join(", "),
+                decapitalize(tag),
+                output_suffix(options, "endpoints", "api")
+            ));
         }
-    }
-    if options.ts_namespaces {
-        lines.push(format!(
-            "import {{ {api_namespace} }} from \"./{}.{}\";",
-            decapitalize(tag),
-            output_suffix(options, "endpoints", "api")
-        ));
-    } else {
-        let operations = endpoints
-            .iter()
-            .map(|endpoint| {
-                endpoint_name(&endpoint.operation_name)
-            })
-            .collect::<Vec<_>>();
-        lines.push(format!(
-            "import {{ {} }} from \"./{}.{}\";",
-            operations.join(", "),
-            decapitalize(tag),
-            output_suffix(options, "endpoints", "api")
-        ));
     }
     lines.push(String::new());
     if options.ts_namespaces {
         lines.push(format!("export namespace {query_namespace} {{"));
+    }
+    if inline {
+        render_inline_endpoints(&mut lines, endpoints, schemas, options, &models_namespace);
+        lines.push(String::new());
     }
     lines.push(format!(
         "export const moduleName = {};",
@@ -3685,7 +3841,7 @@ fn render_query_module(
                 endpoint,
                 options,
                 &models_namespace,
-                &api_namespace,
+                &api_prefix,
                 false,
             );
             lines.push(String::new());
@@ -3694,7 +3850,7 @@ fn render_query_module(
                 endpoint,
                 options,
                 &models_namespace,
-                &api_namespace,
+                &api_prefix,
                 &acl_namespace,
                 false,
             );
@@ -3711,7 +3867,7 @@ fn render_query_module(
                 endpoints,
                 options,
                 &models_namespace,
-                &api_namespace,
+                &api_prefix,
                 &acl_namespace,
             );
             lines.push(String::new());
@@ -3723,7 +3879,7 @@ fn render_query_module(
                     endpoint,
                     options,
                     &models_namespace,
-                    &api_namespace,
+                    &api_prefix,
                     true,
                 );
                 lines.push(String::new());
@@ -3732,7 +3888,7 @@ fn render_query_module(
                     endpoint,
                     options,
                     &models_namespace,
-                    &api_namespace,
+                    &api_prefix,
                     &acl_namespace,
                     true,
                 );
@@ -3751,16 +3907,15 @@ fn render_query_module(
     if !options.ts_namespaces {
         content = content.replace(&format!("{models_namespace}."), "");
         content = content.replace(&format!("{}Models.", capitalize(&options.default_tag)), "");
-        content = content.replace(&format!("{api_namespace}."), "");
         content = content.replace(&format!("{acl_namespace}."), "");
     }
-    let schema_order: Vec<&str> = endpoints
-        .iter()
-        .flat_map(|endpoint| {
-            endpoint.parameters.iter()
-                .map(|parameter| parameter.zod_schema.as_str())
-        })
-        .collect();
+    let mut schema_order = runtime_schemas;
+    schema_order.extend(endpoints.iter().flat_map(|endpoint| {
+        endpoint
+            .parameters
+            .iter()
+            .map(|parameter| parameter.zod_schema.as_str())
+    }));
     resolve_model_namespace_owners(content, tag, model_owners, &schema_order, options)
 }
 
@@ -4364,7 +4519,7 @@ fn render_query_options_native(
     endpoint: &Endpoint,
     options: &GenerateOptions,
     models_namespace: &str,
-    api_namespace: &str,
+    api_prefix: &str,
     infinite: bool,
 ) {
     let (operation, _) = query_names(endpoint);
@@ -4405,7 +4560,7 @@ fn render_query_options_native(
         args.clone()
     };
     if infinite {
-        lines.push(format!("  queryFn: ({{ pageParam, signal }}: {{ pageParam: {}; signal: AbortSignal }}) => {api_namespace}.{api_operation}({endpoint_args}, {{ ...config, signal }}),", page_param_type(endpoint)));
+        lines.push(format!("  queryFn: ({{ pageParam, signal }}: {{ pageParam: {}; signal: AbortSignal }}) => {api_prefix}{api_operation}({endpoint_args}, {{ ...config, signal }}),", page_param_type(endpoint)));
     }
     if infinite && cursor {
         let next_cursor = &options.infinite_query_response_param_names.next_cursor;
@@ -4423,11 +4578,11 @@ fn render_query_options_native(
         lines.push(format!(
             "  initialPageParam: undefined as {CURSOR_PAGE_PARAM_TYPE},"
         ));
-        lines.push(format!("  getNextPageParam: ({{ {binding} }}: Awaited<ReturnType<typeof {api_namespace}.{api_operation}>>) => {variable} ?? undefined,"));
+        lines.push(format!("  getNextPageParam: ({{ {binding} }}: Awaited<ReturnType<typeof {api_prefix}{api_operation}>>) => {variable} ?? undefined,"));
     } else if infinite {
         lines.push("  initialPageParam: 1,".into());
         let names = &options.infinite_query_response_param_names;
-        lines.push(format!("  getNextPageParam: ({{ {}, {}, {}: limitParam }}: Awaited<ReturnType<typeof {api_namespace}.{api_operation}>> & Partial<Record<\"{}\" | \"{}\" | \"{}\", number | null>>) => {{", names.page, names.total_items, names.limit, names.page, names.total_items, names.limit));
+        lines.push(format!("  getNextPageParam: ({{ {}, {}, {}: limitParam }}: Awaited<ReturnType<typeof {api_prefix}{api_operation}>> & Partial<Record<\"{}\" | \"{}\" | \"{}\", number | null>>) => {{", names.page, names.total_items, names.limit, names.page, names.total_items, names.limit));
         lines.push(format!("    const pageParam = {} ?? 1;", names.page));
         lines.push("    const pageSize = limitParam ?? 0;".into());
         lines.push(format!(
@@ -4436,7 +4591,7 @@ fn render_query_options_native(
         ));
         lines.push("  },".into());
     } else {
-        lines.push(format!("  queryFn: ({{ signal }}: {{ signal: AbortSignal }}) => {api_namespace}.{api_operation}({args}{}{{ ...config, signal }}),", if args.is_empty() { "" } else { ", " }));
+        lines.push(format!("  queryFn: ({{ signal }}: {{ signal: AbortSignal }}) => {api_prefix}{api_operation}({args}{}{{ ...config, signal }}),", if args.is_empty() { "" } else { ", " }));
     }
     lines.push("});".into());
 }
@@ -4446,7 +4601,7 @@ fn render_query_hook_native(
     endpoint: &Endpoint,
     options: &GenerateOptions,
     models_namespace: &str,
-    api_namespace: &str,
+    api_prefix: &str,
     acl_namespace: &str,
     infinite: bool,
 ) {
@@ -4454,6 +4609,8 @@ fn render_query_hook_native(
     let api_operation = endpoint_name(&endpoint.operation_name);
     let params = query_function_params(endpoint, options, models_namespace, infinite, false);
     let args = render_arg_list(&params);
+    let hook_params = with_optional_workspace_path_params(params.clone(), options);
+    let workspace = WorkspaceParams::new(endpoint, options, models_namespace);
     render_query_docs(lines, endpoint, options, models_namespace, infinite);
     let hook = format!("use{cap}{}", if infinite { "Infinite" } else { "" });
     let option_type = if infinite && is_cursor_paginated(endpoint) {
@@ -4463,13 +4620,15 @@ fn render_query_hook_native(
     } else {
         "AppQueryOptions"
     };
-    lines.push(format!("export const {hook} = <TData>({}options?: {option_type}<typeof {api_namespace}.{api_operation}, TData>{}) => {{", if params.is_empty() { "".into() } else { format!("{{ {args} }}: {{ {} }}, ", render_param_list(&params)) }, if options.axios_request_config { format!(", config?: {}", request_config_type(options)) } else { String::new() }));
+    lines.push(format!("export const {hook} = <TData>({}options?: {option_type}<typeof {api_prefix}{api_operation}, TData>{}) => {{", if params.is_empty() { "".into() } else { format!("{{ {args} }}: {{ {} }}, ", render_param_list(&hook_params)) }, if options.axios_request_config { format!(", config?: {}", request_config_type(options)) } else { String::new() }));
     lines.push("  const queryConfig = OpenApiQueryConfig.useConfig();".into());
     let has_acl = options.check_acl
         && endpoint.has_acl();
     if has_acl {
         lines.push("  const { checkAcl } = useAclCheck();".into());
     }
+    workspace.push_destructure(lines, "  ");
+    workspace.push_coalescing(lines, "  ");
     lines.push(if infinite { String::new() } else { "  ".into() });
     lines.push(format!(
         "  return {}({{",
@@ -4488,7 +4647,7 @@ fn render_query_hook_native(
         if params.is_empty() {
             "".into()
         } else {
-            format!("{{ {args} }}, ")
+            format!("{{ {} }}, ", workspace.object_args(&params))
         },
         if options.axios_request_config {
             "...config, "
@@ -4510,7 +4669,7 @@ fn render_query_hook_native(
         lines.push(format!(
             "{}checkAcl({acl_namespace}.canUse{cap}({}));",
             if infinite { "      " } else { "    " },
-            acl_args(endpoint)
+            acl_args(endpoint, &workspace)
         ));
         lines.push(format!(
             "      return {options_name}({call_args}).queryFn({{ {}signal }});",
@@ -4521,6 +4680,143 @@ fn render_query_hook_native(
     lines.push("    ...options,".into());
     lines.push("  });".into());
     lines.push("};".into());
+}
+
+/// `getWorkspaceParamNames`: the endpoint's path parameters and ACL condition parameters that the
+/// workspace context can provide, in parameter order.
+fn workspace_param_names(endpoint: &Endpoint, options: &GenerateOptions) -> Vec<String> {
+    if options.workspace_context.is_empty() {
+        return Vec::new();
+    }
+    let params = function_params(endpoint, options, "");
+    let param_names: HashSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
+    let mut conditions: Vec<&AclCondition> = endpoint.acl_conditions().collect();
+    conditions.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut names: Vec<String> = Vec::new();
+    let candidates = params
+        .iter()
+        .filter(|param| param.kind == ParameterKind::Path)
+        .map(|param| param.name.clone())
+        .chain(
+            conditions
+                .iter()
+                .map(|condition| variable_name(&condition.name))
+                .filter(|name| param_names.contains(name.as_str())),
+        );
+    for name in candidates {
+        if !names.contains(&name) && options.workspace_context.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The workspace parameters of one endpoint's hooks: `(replacement, name, type)` for each, where the
+/// replacement (`normalize{Name}`) is the local resolved from the argument or the workspace context.
+struct WorkspaceParams {
+    params: Vec<(String, String, String)>,
+}
+
+impl WorkspaceParams {
+    fn new(endpoint: &Endpoint, options: &GenerateOptions, models_namespace: &str) -> Self {
+        let names = workspace_param_names(endpoint, options);
+        if names.is_empty() {
+            return Self { params: Vec::new() };
+        }
+        let types = function_params(endpoint, options, models_namespace);
+        let params = names
+            .into_iter()
+            .map(|name| {
+                let ty = types
+                    .iter()
+                    .find(|param| param.name == name)
+                    .map(|param| param.ty.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                (format!("normalize{}", capitalize(&name)), name, ty)
+            })
+            .collect();
+        Self { params }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.params.is_empty()
+    }
+
+    fn replacement(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(_, param, _)| param == name)
+            .map(|(replacement, _, _)| replacement.as_str())
+    }
+
+    /// `renderWorkspaceContextDestructure`.
+    fn push_destructure(&self, lines: &mut Vec<String>, indent: &str) {
+        if self.params.is_empty() {
+            return;
+        }
+        let bindings = self
+            .params
+            .iter()
+            .map(|(_, name, _)| format!("{name}: {name}Workspace"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let context_type = self
+            .params
+            .iter()
+            .map(|(_, name, ty)| format!("{name}?: {ty}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        lines.push(format!(
+            "{indent}const {{ {bindings} }} = useWorkspaceContext<{{ {context_type} }}>();"
+        ));
+    }
+
+    /// `renderWorkspaceParamCoalescing`.
+    fn push_coalescing(&self, lines: &mut Vec<String>, indent: &str) {
+        for (replacement, name, _) in &self.params {
+            lines.push(format!("{indent}const {replacement} = {name} ?? {name}Workspace;"));
+            lines.push(format!("{indent}if (!{replacement}) {{"));
+            lines.push(format!(
+                "{indent}  throw Error(`{} not provided`);",
+                capitalize(name)
+            ));
+            lines.push(format!("{indent}}}"));
+        }
+    }
+
+    /// `renderEndpointArgs` with the replacements.
+    fn args(&self, params: &[FunctionParam<'_>]) -> String {
+        params
+            .iter()
+            .map(|param| self.replacement(&param.name).unwrap_or(&param.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// `renderEndpointObjectArgs` with the replacements.
+    fn object_args(&self, params: &[FunctionParam<'_>]) -> String {
+        params
+            .iter()
+            .map(|param| match self.replacement(&param.name) {
+                Some(replacement) => format!("{}: {replacement}", param.name),
+                None => param.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// `optionalPathParams`: path parameters the workspace context can provide are optional in hooks.
+fn with_optional_workspace_path_params<'a>(
+    mut params: Vec<FunctionParam<'a>>,
+    options: &GenerateOptions,
+) -> Vec<FunctionParam<'a>> {
+    for param in &mut params {
+        if param.kind == ParameterKind::Path && options.workspace_context.contains(&param.name) {
+            param.required = false;
+        }
+    }
+    params
 }
 
 fn format_nested_access(root: &str, nested_path: &[&str]) -> String {
@@ -4537,7 +4833,7 @@ fn format_nested_access(root: &str, nested_path: &[&str]) -> String {
     expr
 }
 
-fn acl_args(endpoint: &Endpoint) -> String {
+fn acl_args(endpoint: &Endpoint, workspace: &WorkspaceParams) -> String {
     let mut sorted: Vec<&AclCondition> = endpoint.acl_conditions().collect();
     if sorted.is_empty() {
         return String::new();
@@ -4563,7 +4859,8 @@ fn acl_args(endpoint: &Endpoint) -> String {
             .flatten()
             .map(String::as_str)
             .collect();
-        let expr = format_nested_access(&root_param, &nested);
+        let root = workspace.replacement(&root_param).unwrap_or(&root_param);
+        let expr = format_nested_access(root, &nested);
         if expr == key {
             entries.push(key);
         } else {
@@ -4818,7 +5115,7 @@ fn render_mutation_native(
     all_endpoints: &[&Endpoint],
     options: &GenerateOptions,
     models_namespace: &str,
-    api_namespace: &str,
+    api_prefix: &str,
     acl_namespace: &str,
 ) {
     let (_, cap) = query_names(endpoint);
@@ -4828,8 +5125,12 @@ fn render_mutation_native(
     } else {
         cap.clone()
     };
-    let params = query_function_params(endpoint, options, models_namespace, false, false);
-    let args = render_arg_list(&params);
+    let params = with_optional_workspace_path_params(
+        query_function_params(endpoint, options, models_namespace, false, false),
+        options,
+    );
+    let workspace = WorkspaceParams::new(endpoint, options, models_namespace);
+    let args = workspace.args(&params);
     let media_upload = endpoint.media_upload;
     let scope_params: Vec<&FunctionParam<'_>> = if mutation_scope_enabled(
         endpoint,
@@ -4880,7 +5181,7 @@ fn render_mutation_native(
         format!(", {{ {variables} }}")
     };
     lines.push(format!(
-        "export const use{mutation_cap} = ({path_arg}options?: AppMutationOptions<typeof {api_namespace}.{api_operation}{variables_arg}>{}{}) => {{",
+        "export const use{mutation_cap} = ({path_arg}options?: AppMutationOptions<typeof {api_prefix}{api_operation}{variables_arg}>{}{}) => {{",
         if options.mutation_effects { " & MutationEffectsOptions" } else { "" },
         if options.axios_request_config { format!(", config?: {}", request_config_type(options)) } else { String::new() }
     ));
@@ -4892,13 +5193,14 @@ fn render_mutation_native(
     if has_acl {
         lines.push("  const { checkAcl } = useAclCheck();".into());
     }
+    workspace.push_destructure(lines, "  ");
     if options.mutation_effects {
         let tag = endpoint.tag_or(&options.default_tag);
         lines.push(format!("  const {{ runMutationEffects }} = useMutationEffects<QueryModule.{tag}>({{ currentModule: moduleName }});"));
     }
     lines.push(String::new());
     lines.push("  return useMutation({".into());
-    let has_body = has_acl || media_upload;
+    let has_body = has_acl || media_upload || !workspace.is_empty();
     let mut mutation_args = effective_args.clone();
     if media_upload {
         if !mutation_args.is_empty() {
@@ -4916,23 +5218,24 @@ fn render_mutation_native(
         },
         if has_body { "{ " } else { "" }
     ));
+    workspace.push_coalescing(lines, "      ");
     if has_acl {
         lines.push(format!(
             "      checkAcl({acl_namespace}.canUse{cap}({}));",
-            acl_args(endpoint)
+            acl_args(endpoint, &workspace)
         ));
     }
     if media_upload {
         render_media_upload_body(
             lines,
-            api_namespace,
+            api_prefix,
             &api_operation,
             &args,
             options.axios_request_config,
             options,
         );
         lines.push("    },".into());
-    } else if has_acl {
+    } else if has_body {
         let config_arg = if options.axios_request_config {
             if args.is_empty() {
                 "config"
@@ -4943,7 +5246,7 @@ fn render_mutation_native(
             ""
         };
         lines.push(format!(
-            "      return {api_namespace}.{api_operation}({args}{config_arg})"
+            "      return {api_prefix}{api_operation}({args}{config_arg})"
         ));
         lines.push("    },".into());
     } else {
@@ -4957,7 +5260,7 @@ fn render_mutation_native(
             ""
         };
         lines.push(format!(
-            "      {api_namespace}.{api_operation}({args}{config_arg})"
+            "      {api_prefix}{api_operation}({args}{config_arg})"
         ));
         lines.push(",".into());
     }
@@ -4998,6 +5301,7 @@ fn render_mutation_native(
                     destructured.join(", ")
                 ));
             }
+            workspace.push_coalescing(lines, "      ");
             let keys = updates
                 .iter()
                 .map(|query| {
@@ -5007,7 +5311,7 @@ fn render_mutation_native(
                             .into_iter()
                             .filter(|param| param.required)
                             .collect();
-                    format!("keys.{name}({})", render_arg_list(&required))
+                    format!("keys.{name}({})", workspace.args(&required))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -5027,7 +5331,7 @@ fn render_mutation_native(
 
 fn render_media_upload_body(
     lines: &mut Vec<String>,
-    api_namespace: &str,
+    api_prefix: &str,
     operation: &str,
     args: &str,
     has_config: bool,
@@ -5043,7 +5347,7 @@ fn render_media_upload_body(
         ""
     };
     lines.push(format!(
-        "      const uploadInstructions = await {api_namespace}.{operation}({args}{config_arg});"
+        "      const uploadInstructions = await {api_prefix}{operation}({args}{config_arg});"
     ));
     lines.push("      ".into());
     lines.push("      if (file && uploadInstructions.url) {".into());
@@ -5695,7 +5999,7 @@ mod cursor_pagination_tests {
                 .to_string()
         ));
         let mut lines = Vec::new();
-        render_query_options_native(&mut lines, endpoint, &options, "", "ItemsApi", true);
+        render_query_options_native(&mut lines, endpoint, &options, "", "ItemsApi.", true);
         let code = lines.join("\n");
         assert!(code.contains("ItemsApi.list(undefined, pageParam, { ...config, signal })"));
         assert!(code.contains("pageParam: string | undefined;"));

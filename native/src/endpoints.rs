@@ -53,6 +53,117 @@ pub struct Endpoint {
     /// Render-only: a cursor paginated GET endpoint (`isCursorPaginatedGetEndpoint`).
     #[serde(skip)]
     pub cursor_paginated: bool,
+    /// The document problems found extracting this operation, reported by `check`.
+    #[serde(skip)]
+    pub validation_errors: Vec<ValidationError>,
+}
+
+/// A document problem `openapi-codegen check` reports, as `{ type, message }`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ValidationError {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl ValidationError {
+    fn new(kind: &'static str, message: String) -> Self {
+        Self { kind, message }
+    }
+}
+
+/// `HTTP_STATUS_CODES`: the reason phrase validation messages describe a status code with.
+fn status_code_reason(status_code: &str) -> &'static str {
+    match status_code {
+        "100" => "Continue",
+        "101" => "Switching Protocols",
+        "102" => "Processing",
+        "103" => "Early Hints",
+        "200" => "OK",
+        "201" => "Created",
+        "202" => "Accepted",
+        "203" => "Non-Authoritative Information",
+        "204" => "No Content",
+        "205" => "Reset Content",
+        "206" => "Partial Content",
+        "300" => "Ambiguous",
+        "301" => "Moved Permanently",
+        "302" => "Found",
+        "303" => "See Other",
+        "304" => "Not Modified",
+        "307" => "Temporary Redirect",
+        "308" => "Permanent Redirect",
+        "400" => "Bad Request",
+        "401" => "Unauthorized",
+        "402" => "Payment Required",
+        "403" => "Forbidden",
+        "404" => "Not Found",
+        "405" => "Method Not Allowed",
+        "406" => "Not Acceptable",
+        "407" => "Proxy Authentication Required",
+        "408" => "Request Timeout",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "411" => "Length Required",
+        "412" => "Precondition Failed",
+        "413" => "Payload Too Large",
+        "414" => "URI Too Long",
+        "415" => "Unsupported Media Type",
+        "416" => "Requested Range Not Satisfiable",
+        "417" => "Expectation Failed",
+        "418" => "I Am a Teapot",
+        "421" => "Misdirected Request",
+        "422" => "Unprocessable Entity",
+        "424" => "Failed Dependency",
+        "428" => "Precondition Required",
+        "429" => "Too Many Requests",
+        "500" => "Internal Server Error",
+        "501" => "Not Implemented",
+        "502" => "Bad Gateway",
+        "503" => "Service Unavailable",
+        "504" => "Gateway Timeout",
+        "505" => "HTTP Version Not Supported",
+        // JavaScript interpolates the missing table entry.
+        _ => "undefined",
+    }
+}
+
+fn describe_status_code(status_code: &str) -> String {
+    format!("{status_code} ({})", status_code_reason(status_code))
+}
+
+/// `getOperationDescriptor`: the operation's id, or its method and path.
+fn operation_descriptor(operation: &Map<String, Value>, endpoint: &Endpoint) -> String {
+    match operation.get("operationId").and_then(Value::as_str) {
+        Some(operation_id) => operation_id.to_string(),
+        None => format!("{} {}", endpoint.method, endpoint.path),
+    }
+}
+
+/// `invalidVariableNameCharactersToCamel`, which a valid operation id is unchanged by.
+fn invalid_variable_name_characters_to_camel(value: &str) -> String {
+    let trimmed = value.trim_start_matches(|character: char| {
+        !(character.is_ascii_alphabetic() || character == '_' || character == '$')
+    });
+    let mut output = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+            output.push(character);
+            continue;
+        }
+        // A run of invalid characters is dropped, capitalizing the word character after it.
+        while chars
+            .peek()
+            .is_some_and(|next| !(next.is_ascii_alphanumeric() || *next == '_' || *next == '$'))
+        {
+            chars.next();
+        }
+        if let Some(next) = chars.next_if(|next| next.is_ascii_alphanumeric() || *next == '_') {
+            output.extend(next.to_uppercase());
+        }
+    }
+    output
 }
 
 fn default_request_format() -> String {
@@ -614,6 +725,7 @@ impl<'a> Context<'a> {
             response_description: None,
             acl: None,
             cursor_paginated: false,
+            validation_errors: Vec::new(),
         };
 
         if let Some(request_body) = operation.get("requestBody") {
@@ -629,7 +741,28 @@ impl<'a> Context<'a> {
                 endpoint.parameters.push(parameter);
             }
         }
-        add_missing_path_parameters(&endpoint.path, &mut endpoint.parameters);
+        let missing_path_parameters =
+            add_missing_path_parameters(&endpoint.path, &mut endpoint.parameters);
+        if let Some(operation_id) = operation.get("operationId").and_then(Value::as_str) {
+            if !operation_id.is_empty()
+                && operation_id != invalid_variable_name_characters_to_camel(operation_id)
+            {
+                endpoint.validation_errors.push(ValidationError::new(
+                    "invalid-operation-id",
+                    format!("Operation {operation_id}"),
+                ));
+            }
+        }
+        if !missing_path_parameters.is_empty() {
+            endpoint.validation_errors.push(ValidationError::new(
+                "missing-path-parameter",
+                format!(
+                    "Path {} is missing [{}]",
+                    indexed.path,
+                    missing_path_parameters.join(", ")
+                ),
+            ));
+        }
 
         if let Some(responses) = operation.get("responses").and_then(Value::as_object) {
             for (status_code, raw_response) in responses {
@@ -662,6 +795,16 @@ impl<'a> Context<'a> {
                     {
                         endpoint.response_format = Some(media_type.clone());
                     }
+                } else if status_code == "200" {
+                    let message = format!(
+                        "Operation {} expected HTTP status code {} but received {}",
+                        operation_descriptor(operation, &endpoint),
+                        describe_status_code("204"),
+                        describe_status_code("200"),
+                    );
+                    endpoint
+                        .validation_errors
+                        .push(ValidationError::new("invalid-status-code", message));
                 }
                 let schema = matching.and_then(|(_, media)| media.get("schema"));
                 if let Some(schema) = schema {
@@ -740,40 +883,103 @@ impl<'a> Context<'a> {
         if endpoint.response.is_empty() {
             endpoint.response = default_response();
         }
-        endpoint.acl = self.endpoint_acl(operation, &endpoint);
+        let success_status_codes: Vec<&str> = operation
+            .get("responses")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|responses| responses.keys())
+            .filter(|status_code| status_code.parse::<u16>().is_ok_and(is_success))
+            .map(String::as_str)
+            .collect();
+        if success_status_codes.len() > 1 {
+            let message = format!(
+                "Operation {} has multiple success HTTP status codes: {}",
+                operation_descriptor(operation, &endpoint),
+                success_status_codes
+                    .iter()
+                    .map(|status_code| describe_status_code(status_code))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            endpoint
+                .validation_errors
+                .push(ValidationError::new("multiple-success-status-codes", message));
+        }
+        let (acl, missing_conditions) = self.endpoint_acl(operation, &endpoint);
+        endpoint.acl = acl;
+        for name in missing_conditions {
+            let message = format!(
+                "Condition property {name} is not found in parameters or body in operation {}",
+                operation_descriptor(operation, &endpoint)
+            );
+            endpoint
+                .validation_errors
+                .push(ValidationError::new("missing-acl-condition-property", message));
+        }
+        let requires_authorization = operation
+            .get("security")
+            .and_then(Value::as_array)
+            .and_then(|security| security.first())
+            .and_then(|requirement| requirement.get("Authorization"))
+            .is_some_and(is_truthy);
+        for (required, status_code) in [
+            (requires_authorization, "401"),
+            (endpoint.first_acl().is_some(), "403"),
+        ] {
+            if required
+                && !endpoint
+                    .response_status_codes
+                    .iter()
+                    .any(|code| code == status_code)
+            {
+                let message = format!(
+                    "Missing HTTP status code {} in operation {}",
+                    describe_status_code(status_code),
+                    operation_descriptor(operation, &endpoint)
+                );
+                endpoint
+                    .validation_errors
+                    .push(ValidationError::new("missing-status-code", message));
+            }
+        }
         Ok(endpoint)
     }
 
+    /// The endpoint's `x-acl` rules, and the condition names no parameter or body property types.
     fn endpoint_acl(
         &self,
         operation: &Map<String, Value>,
         endpoint: &Endpoint,
-    ) -> Option<Vec<EndpointAcl>> {
-        let acl = operation.get("x-acl")?.as_array()?;
+    ) -> (Option<Vec<EndpointAcl>>, Vec<String>) {
+        let mut missing = Vec::new();
+        let Some(acl) = operation.get("x-acl").and_then(Value::as_array) else {
+            return (None, missing);
+        };
         if acl.is_empty() {
-            return None;
+            return (None, missing);
         }
-        Some(
-            acl.iter()
-                .map(|item| {
-                    let mut rule = item.as_object().cloned().unwrap_or_default();
-                    // Derived below; a document value would serialize twice.
-                    rule.shift_remove("conditionsTypes");
-                    let mut conditions_types = Vec::new();
-                    if let Some(conditions) = item.get("conditions").and_then(Value::as_object) {
-                        for name in conditions.keys() {
-                            if let Some(info) = self.acl_condition(name, acl, endpoint) {
-                                conditions_types.push(info);
-                            }
+        let rules = acl
+            .iter()
+            .map(|item| {
+                let mut rule = item.as_object().cloned().unwrap_or_default();
+                // Derived below; a document value would serialize twice.
+                rule.shift_remove("conditionsTypes");
+                let mut conditions_types = Vec::new();
+                if let Some(conditions) = item.get("conditions").and_then(Value::as_object) {
+                    for name in conditions.keys() {
+                        match self.acl_condition(name, acl, endpoint) {
+                            Some(info) => conditions_types.push(info),
+                            None => missing.push(name.clone()),
                         }
                     }
-                    EndpointAcl {
-                        rule,
-                        conditions_types,
-                    }
-                })
-                .collect(),
-        )
+                }
+                EndpointAcl {
+                    rule,
+                    conditions_types,
+                }
+            })
+            .collect();
+        (Some(rules), missing)
     }
 
     fn find_property_schema<'b>(&'b self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)> {
@@ -1753,8 +1959,10 @@ fn path_param_name(name: &str) -> String {
         .collect::<String>()
         .replace('#', "_")
 }
-fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParameter>) {
+/// Adds a string parameter for each `:name` in the path no parameter declares; returns their names.
+fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParameter>) -> Vec<String> {
     let names: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
+    let mut missing = Vec::new();
     let bytes = path.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -1773,6 +1981,7 @@ fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParamete
         }
         let name = &path[start..end];
         if !names.contains(name) {
+            missing.push(name.to_string());
             parameters.push(EndpointParameter {
                 name: name.into(),
                 kind: ParameterKind::Path,
@@ -1786,12 +1995,36 @@ fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParamete
         }
         index = end;
     }
+    missing
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn operation_ids_are_valid_when_camel_case_leaves_them_unchanged() {
+        for (operation_id, expected) in [
+            ("listItems", "listItems"),
+            ("list_items$", "list_items$"),
+            ("list-items", "listItems"),
+            ("list--items", "listItems"),
+            ("list items-", "listItems"),
+            ("a-$b", "a$b"),
+            ("1list", "list"),
+            ("-list", "list"),
+            ("Items.list", "ItemsList"),
+        ] {
+            assert_eq!(invalid_variable_name_characters_to_camel(operation_id), expected);
+        }
+    }
+
+    #[test]
+    fn status_codes_are_described_with_their_reason() {
+        assert_eq!(describe_status_code("204"), "204 (No Content)");
+        assert_eq!(describe_status_code("299"), "299 (undefined)");
+    }
 
     #[test]
     fn schema_complexity_preserves_inline_and_named_boundaries() {

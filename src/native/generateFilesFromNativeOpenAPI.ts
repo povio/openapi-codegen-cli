@@ -34,7 +34,7 @@ export type NativeOutputFiles = {
 /**
  * Generates the output files natively: compile, render, name, trim, and (with `write`) write the
  * changed files, so rendered contents only reach JavaScript when they still need formatting.
- * Returns undefined when the native renderer does not support the options.
+ * Returns undefined when the native renderer could not render every file.
  */
 export function generateNativeOutputFiles(
   source: string,
@@ -44,9 +44,6 @@ export function generateNativeOutputFiles(
 ): NativeOutputFiles | undefined {
   if (options.standalone && options.importPath === "ts") {
     options = { ...options, importPath: "relative" };
-  }
-  if (!supportsCompleteNativeRender(options)) {
-    return undefined;
   }
   const result = generateNativeFiles(
     source,
@@ -65,7 +62,7 @@ export function generateNativeOutputFiles(
   };
 }
 
-/** Every generated file with its content, without writing anything. Throws for unsupported options. */
+/** Every generated file with its content, without writing anything. */
 export function generateFilesFromNativeOpenAPI(
   source: string,
   yaml: boolean,
@@ -77,24 +74,11 @@ export function generateFilesFromNativeOpenAPI(
     write: false,
     skipExistingCheck: true,
   });
-  if (!output) throw unsupportedNativeOptionsError(options);
+  if (!output) throw incompleteNativeRenderError();
   return output.changed;
 }
 
-/** The error for options the native renderer cannot generate. */
-export function unsupportedNativeOptionsError(options: GenerateOptions) {
-  const unsupported = [
-    !options.splitByTags && "splitByTags: false",
-    options.inlineEndpoints && "inlineEndpoints: true",
-    (options.workspaceContext?.length ?? 0) > 0 && "workspaceContext",
-  ].filter(Boolean);
-  return new Error(
-    unsupported.length > 0
-      ? `OpenAPI codegen does not support these options: ${unsupported.join(", ")}`
-      : "OpenAPI codegen could not render the selected options",
-  );
-}
-
-export function supportsCompleteNativeRender(options: GenerateOptions) {
-  return options.splitByTags && !options.inlineEndpoints && (options.workspaceContext?.length ?? 0) === 0;
+/** The error for a native render that did not produce every file. */
+export function incompleteNativeRenderError() {
+  return new Error("OpenAPI codegen could not render the selected options");
 }

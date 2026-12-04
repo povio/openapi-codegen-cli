@@ -19,7 +19,7 @@ The tool partially leverages code from [openapi-zod-client](https://github.com/a
 v4 contains breaking changes. Regenerate your clients after upgrading and check the following:
 
 - **Runtime requirements.** Node.js 22 or newer (or Bun 1.4.4 or newer) is required. Node 18 and 20 are no longer supported.
-- **Native renderer.** The CLI, Vite plugin and Metro plugin generate code with the bundled Rust renderer, which needs a native binary for the platform. There is no TypeScript fallback. `splitByTags: false`, `inlineEndpoints` and `workspaceContext` are not supported and fail with an error.
+- **Native renderer.** The CLI, Vite plugin and Metro plugin generate code with the bundled Rust renderer, which needs a native binary for the platform. There is no TypeScript fallback. Every generator option is supported, including `splitByTags: false`, `inlineEndpoints` and `workspaceContext`.
 - **Builder configs removed.** The `builderConfigs` option (`--builderConfigs`) and the related `filterParamName`, `dataResponseParamNames`, `dynamicInputsImportPath` and `dynamicColumnsImportPath` options were removed, along with the generated `*.configs.ts` files. Remove these options from your configuration; a typed configuration that still sets them no longer compiles. There is no replacement in the generator, so keep any builder configuration you still need in application code.
 - **No `any` in generated schemas.** Free-form values (`additionalProperties: true`, arrays without `items`, untyped schemas) are generated as `z.unknown()` instead of `z.any()`, so their inferred type is `unknown`. Narrow these values before use.
 - **Typed invalidation maps.** Generated clients no longer augment a global type registry, so several clients can be compiled together. `InvalidationMap` takes the query module enum and its mutations (`InvalidationMap<QueryModule, QueryModuleMutations>`), and each generated `queryModules.ts` exports a ready-made `QueryModuleInvalidationMap` alias. `RegisteredQueryModule` and the global `OpenApiCodegenQueryModules` / `OpenApiCodegenQueryModuleMutations` interfaces were removed. See [Typed invalidation maps](#typed-invalidation-maps).
@@ -225,7 +225,7 @@ The native core caches up to two successful compilations per process within a 32
 
 Release packages include native binaries for Linux x64, macOS arm64, and Windows x64. Build a binary for the current platform with `bun run build:native`.
 
-Runner integration tests cover input/output, stale-file cleanup, unchanged files, and incremental runs, and the configuration tests load generated models for every supported layout to check runtime references.
+Runner integration tests cover input/output, stale-file cleanup, unchanged files, and incremental runs. The configuration tests render every layout combination and representative values of every other option, and load generated models for every layout to check runtime references.
 
 With `incremental` (the default), the generator records what it produced for each output directory in `node_modules/.cache/openapi-codegen` (or the system temp directory when there is no `node_modules`). A run whose OpenAPI source, resolved config, and generator build are unchanged, and whose files all still exist, is skipped. Otherwise only files whose generated content changed are written, so files rewritten afterwards by a formatter or post-processing script are left alone. Edits to generated files are therefore kept until that file's generated content changes; pass `--no-incremental` to rewrite every file.
 

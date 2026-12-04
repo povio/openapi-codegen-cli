@@ -408,6 +408,7 @@ fn compile_rendered_files(
         schema_owners.insert(name.clone(), Value::String(owner));
     }
     let render_started = std::time::Instant::now();
+    group_unsplit_output(&mut endpoints, &mut schema_owners, &mut usage_tags, options);
     render::resolve_parameter_types(&mut endpoints, &document);
     let render_endpoints = &endpoints;
     let (rendered_models, rendered_endpoints, rendered_queries, rendered_acl, rendered_shared) =
@@ -444,6 +445,7 @@ fn compile_rendered_files(
                                     render::render_queries(
                                         render_endpoints,
                                         &document,
+                                        &ordered_schemas,
                                         &schema_owners,
                                         options,
                                     )
@@ -477,9 +479,6 @@ fn compile_rendered_files(
         .collect::<rustc_hash::FxHashSet<_>>()
         .len();
     let rendered_complete = options.native_compact
-        && options.split_by_tags
-        && !options.inline_endpoints
-        && options.workspace_context.is_empty()
         && (!options.acl
             || (rendered_acl.len() == acl_tag_count && rendered_shared.contains_key("appAcl")));
     let mut rendered_tags = indexmap::IndexSet::new();
@@ -529,6 +528,29 @@ fn compile_rendered_files(
         tags,
         base_url,
     }))
+}
+
+/// Without `splitByTags`, everything is generated into the single default-tag module: every
+/// endpoint and schema belongs to the default tag.
+fn group_unsplit_output(
+    endpoints: &mut [endpoints::Endpoint],
+    schema_owners: &mut crate::json::Map<String, Value>,
+    usage_tags: &mut rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<String>>,
+    options: &config::GenerateOptions,
+) {
+    if options.split_by_tags {
+        return;
+    }
+    for endpoint in endpoints.iter_mut() {
+        endpoint.tags = Some(vec![options.default_tag.clone()]);
+    }
+    for owner in schema_owners.values_mut() {
+        *owner = Value::String(options.default_tag.clone());
+    }
+    for tags in usage_tags.values_mut() {
+        tags.clear();
+        tags.insert(options.default_tag.clone());
+    }
 }
 
 fn compile_data_impl(
@@ -704,6 +726,7 @@ fn compile_data_with_options(
         schema_owners.insert(name.clone(), Value::String(owner));
     }
     let render_started = std::time::Instant::now();
+    group_unsplit_output(&mut endpoints, &mut schema_owners, &mut usage_tags, options);
     render::resolve_parameter_types(&mut endpoints, &document);
     let render_endpoints = &endpoints;
     let (rendered_models, rendered_endpoints, rendered_queries, rendered_acl, rendered_shared) =
@@ -740,6 +763,7 @@ fn compile_data_with_options(
                                     render::render_queries(
                                         render_endpoints,
                                         &document,
+                                        &ordered_schemas,
                                         &schema_owners,
                                         options,
                                     )
@@ -773,9 +797,6 @@ fn compile_data_with_options(
         .collect::<rustc_hash::FxHashSet<_>>()
         .len();
     let rendered_complete = options.native_compact
-        && options.split_by_tags
-        && !options.inline_endpoints
-        && options.workspace_context.is_empty()
         && (!options.acl
             || (rendered_acl.len() == acl_tag_count && rendered_shared.contains_key("appAcl")));
     let mut rendered_tags = indexmap::IndexSet::new();
@@ -786,6 +807,16 @@ fn compile_data_with_options(
     let rendered_tags = rendered_tags.into_iter().collect::<Vec<_>>();
     let compact = || Value::Object(crate::json::Map::new());
     let mut data = crate::json::Map::new();
+    data.insert(
+        "validationErrors".into(),
+        crate::json::to_value(
+            endpoints
+                .iter()
+                .flat_map(|endpoint| &endpoint.validation_errors)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    );
     data.insert(
         "endpoints".into(),
         if rendered_complete {
