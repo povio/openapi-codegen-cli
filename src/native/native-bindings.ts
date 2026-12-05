@@ -65,6 +65,7 @@ type NativeBindings = {
     hashes: string[];
     changedNames: string[];
     changedContents: string[];
+    writtenNames: string[];
     written: number;
     elapsedMicros: number;
   };

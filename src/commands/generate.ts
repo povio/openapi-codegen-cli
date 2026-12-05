@@ -24,6 +24,8 @@ export type GenerateParams = {
     | "output"
     | "clearOutput"
     | "incremental"
+    | "format"
+    | "formatter"
     | "tsNamespaces"
     | "tsPath"
     | "splitByTags"

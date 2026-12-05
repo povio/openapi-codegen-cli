@@ -45,6 +45,7 @@ pub struct GeneratedFiles {
     /// Changed files the caller formats and writes (only when not writing here).
     pub changed_names: Vec<String>,
     pub changed_contents: Vec<String>,
+    pub written_names: Vec<String>,
     pub written: u32,
 }
 
@@ -90,6 +91,7 @@ pub fn generate_files(
         hashes: Vec::with_capacity(prepared.len()),
         changed_names: Vec::new(),
         changed_contents: Vec::new(),
+        written_names: Vec::new(),
         written: 0,
     };
     let mut to_write = Vec::new();
@@ -107,7 +109,9 @@ pub fn generate_files(
         }
     }
     if write.write {
-        result.written = write_files(&to_write, write.skip_existing_check)?;
+        let written_names = write_files(&to_write, write.skip_existing_check)?;
+        result.written = written_names.len() as u32;
+        result.written_names = written_names;
     }
     if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
         eprintln!(
@@ -270,8 +274,8 @@ fn absolute_key(output_absolute: &Path, relative: &str) -> String {
 
 const PARALLEL_WRITE_THRESHOLD: usize = 32;
 
-/// Writes files whose content differs from disk, in parallel. Returns how many were written.
-fn write_files(files: &[(String, String)], skip_existing_check: bool) -> Result<u32, String> {
+/// Writes files whose content differs from disk, in parallel. Returns the paths that were written.
+fn write_files(files: &[(String, String)], skip_existing_check: bool) -> Result<Vec<String>, String> {
     let mut directories: Vec<&Path> = files
         .iter()
         .filter_map(|(name, _)| Path::new(name).parent())
@@ -282,33 +286,33 @@ fn write_files(files: &[(String, String)], skip_existing_check: bool) -> Result<
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
-    let write_one = |(name, content): &(String, String)| -> Result<u32, String> {
+    let write_one = |(name, content): &(String, String)| -> Result<Option<String>, String> {
         if !skip_existing_check {
             match std::fs::read(name) {
-                Ok(existing) if existing == content.as_bytes() => return Ok(0),
+                Ok(existing) if existing == content.as_bytes() => return Ok(None),
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("{name}: {error}")),
             }
         }
         std::fs::write(name, content).map_err(|error| format!("{name}: {error}"))?;
-        Ok(1)
+        Ok(Some(name.clone()))
     };
     // A few files (an incremental run) are quicker to write here than to hand to the pool.
     let written = if files.len() < PARALLEL_WRITE_THRESHOLD {
         files
             .iter()
             .map(write_one)
-            .collect::<Result<Vec<u32>, String>>()?
+            .collect::<Result<Vec<Option<String>>, String>>()?
     } else {
         crate::render_pool::install(|| {
             files
                 .par_iter()
                 .map(write_one)
-                .collect::<Result<Vec<u32>, String>>()
+                .collect::<Result<Vec<Option<String>>, String>>()
         })??
     };
-    Ok(written.into_iter().sum())
+    Ok(written.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

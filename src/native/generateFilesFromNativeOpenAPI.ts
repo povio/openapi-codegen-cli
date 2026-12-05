@@ -28,6 +28,8 @@ export type NativeOutputFiles = {
   hashes: string[];
   /** Changed files left to format and write (when not written natively). */
   changed: GenerateFileData[];
+  /** Paths actually written natively (when `write` is true). */
+  writtenPaths: string[];
   written: number;
 };
 
@@ -67,6 +69,7 @@ export function generateNativeOutputFiles(
     names: result.names,
     hashes: result.hashes,
     changed: result.changedNames.map((fileName, index) => ({ fileName, content: result.changedContents[index] })),
+    writtenPaths: result.writtenNames,
     written: result.written,
   };
 }
