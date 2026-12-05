@@ -2,13 +2,14 @@ import fs from "fs";
 import path from "path";
 
 import { OpenAPICodegenConfig } from "@/generators/types/config";
-import { GenerateFileFormatter } from "@/generators/types/generate";
+import { GenerateAfterWriteHook, GenerateFileFormatter } from "@/generators/types/generate";
 import { createOpenApiCodegenRunner } from "@/plugins/openapi-codegen.runner";
 
 import type { IncomingMessage, ServerResponse } from "http";
 
 export type OpenApiCodegenMetroConfig = OpenAPICodegenConfig & {
   formatGeneratedFile?: GenerateFileFormatter;
+  onAfterWrite?: GenerateAfterWriteHook;
 };
 
 export type OpenApiCodegenMetroOptions = {

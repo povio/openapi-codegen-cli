@@ -43,17 +43,25 @@ describe.each(["js", "native"])("formatting with the project's oxfmt config (%s)
     await rm(project, { recursive: true, force: true });
   });
 
-  const generate = (format?: boolean) =>
+  const generate = (
+    format?: boolean,
+    extra?: {
+      formatter?: "auto" | "oxfmt" | "bun";
+      onAfterWrite?: (writtenPaths: string[]) => void | Promise<void>;
+    },
+  ) =>
     runGenerate({
       fileConfig: {
         input,
         output,
         format,
+        formatter: extra?.formatter,
         modelsInCommon: true,
         acl: false,
         mutationEffects: false,
         restClientImportPath: "@test/rest",
       },
+      onAfterWrite: extra?.onAfterWrite,
     });
   const api = () => readFile(path.join(output, "records/records.api.ts"), "utf8");
   const setConfig = (config: object) => writeFile(path.join(project, ".oxfmtrc.json"), JSON.stringify(config));
@@ -81,5 +89,40 @@ describe.each(["js", "native"])("formatting with the project's oxfmt config (%s)
     await setConfig({ singleQuote: false });
     expect((await generate()).skipped).toBe(false);
     expect(await api()).toContain('from "@test/rest"');
+  });
+
+  test('formats with formatter: "bun" without oxfmt installed and reformats when config changes', async () => {
+    await rm(path.join(project, "node_modules/oxfmt"), { recursive: true, force: true });
+    await setConfig({ singleQuote: true });
+    await generate(true, { formatter: "bun" });
+    expect(await api()).toContain("from '@test/rest'");
+    expect((await generate(true, { formatter: "bun" })).skipped).toBe(true);
+
+    await setConfig({ singleQuote: false });
+    expect((await generate(true, { formatter: "bun" })).skipped).toBe(false);
+    expect(await api()).toContain('from "@test/rest"');
+  });
+
+  test("falls back to bun fmt automatically when oxfmt is not installed under Bun", async () => {
+    await rm(path.join(project, "node_modules/oxfmt"), { recursive: true, force: true });
+    await setConfig({ singleQuote: true });
+    await generate();
+    expect(await api()).toContain("from '@test/rest'");
+  });
+
+  test("invokes onAfterWrite once with all written paths and skips when unchanged", async () => {
+    const calls: string[][] = [];
+    const onAfterWrite = (writtenPaths: string[]) => {
+      calls.push(writtenPaths);
+    };
+
+    await generate(false, { onAfterWrite });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].length).toBeGreaterThan(0);
+    expect(calls[0].some((filePath) => filePath.endsWith("records/records.api.ts"))).toBe(true);
+
+    const second = await generate(false, { onAfterWrite });
+    expect(second.skipped).toBe(true);
+    expect(calls).toHaveLength(1);
   });
 });

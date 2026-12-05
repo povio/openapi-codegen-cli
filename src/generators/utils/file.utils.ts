@@ -36,16 +36,16 @@ type WriteGenerateFileDataOptions = {
   skipExistingCheck?: boolean;
 };
 
-async function writeFileIfChanged(file: string, data: string, skipExistingCheck = false) {
+async function writeFileIfChanged(file: string, data: string, skipExistingCheck = false): Promise<boolean> {
   if (skipExistingCheck) {
     await fs.promises.writeFile(file, data, "utf-8");
-    return;
+    return true;
   }
 
   try {
     const existingData = await fs.promises.readFile(file, "utf-8");
     if (existingData === data) {
-      return;
+      return false;
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -54,31 +54,42 @@ async function writeFileIfChanged(file: string, data: string, skipExistingCheck 
   }
 
   await fs.promises.writeFile(file, data, "utf-8");
+  return true;
 }
 
-async function writeFile({ fileName, content }: GenerateFileData, options?: WriteGenerateFileDataOptions) {
+async function writeFile(
+  { fileName, content }: GenerateFileData,
+  options?: WriteGenerateFileDataOptions,
+): Promise<string | undefined> {
   const formattedContent = options?.formatGeneratedFile
     ? await options.formatGeneratedFile({ fileName, content })
     : content;
 
   await fs.promises.mkdir(path.dirname(fileName), { recursive: true });
-  await writeFileIfChanged(fileName, formattedContent, options?.skipExistingCheck);
+  const written = await writeFileIfChanged(fileName, formattedContent, options?.skipExistingCheck);
+  return written ? fileName : undefined;
 }
 
-export async function writeGenerateFileData(filesData: GenerateFileData[], options?: WriteGenerateFileDataOptions) {
+export async function writeGenerateFileData(
+  filesData: GenerateFileData[],
+  options?: WriteGenerateFileDataOptions,
+): Promise<string[]> {
   if (!options?.formatGeneratedFile) {
     const directories = new Set(filesData.map(({ fileName }) => path.dirname(fileName)));
     for (const directory of directories) {
       fs.mkdirSync(directory, { recursive: true });
     }
-    await Promise.all(
-      filesData.map(({ fileName, content }) => writeFileIfChanged(fileName, content, options?.skipExistingCheck)),
+    const results = await Promise.all(
+      filesData.map(async ({ fileName, content }) =>
+        (await writeFileIfChanged(fileName, content, options?.skipExistingCheck)) ? fileName : undefined,
+      ),
     );
-    return;
+    return results.filter((fileName): fileName is string => fileName !== undefined);
   }
 
   // Formatters such as oxfmt work off-thread, so format and write every file concurrently.
-  await Promise.all(filesData.map((file) => writeFile(file, options)));
+  const results = await Promise.all(filesData.map((file) => writeFile(file, options)));
+  return results.filter((fileName): fileName is string => fileName !== undefined);
 }
 
 export function removeStaleGeneratedFiles({
