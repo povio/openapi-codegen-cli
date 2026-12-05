@@ -3213,7 +3213,8 @@ fn render_app_acl(endpoints: &[Value]) -> Option<String> {
                     let ty = condition
                         .get("type")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
+                        .filter(|ty| !ty.is_empty())
+                        .unwrap_or("unknown");
                     format!("{name}{optional}: {ty},")
                 })
                 .collect::<Vec<_>>()
@@ -3465,7 +3466,8 @@ fn condition_type(condition: &Value, models_namespace: &str, options: &GenerateO
         condition
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|ty| !ty.is_empty())
+            .unwrap_or("unknown")
             .to_string()
     }
 }

@@ -65,6 +65,32 @@ function findPropertySchema(
   return undefined;
 }
 
+function unwrapConditionSchema(
+  schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject,
+): OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject {
+  let current = schema;
+  const seen = new Set<unknown>();
+  while (!isReferenceObject(current) && !current.type && !seen.has(current)) {
+    seen.add(current);
+    if (Array.isArray(current.allOf) && current.allOf.length === 1) {
+      current = current.allOf[0];
+      continue;
+    }
+    const union = current.anyOf ?? current.oneOf;
+    if (Array.isArray(union)) {
+      const nonNull = union.filter(
+        (branch) => isReferenceObject(branch) || (branch.type as string | undefined) !== "null",
+      );
+      if (nonNull.length === 1) {
+        current = nonNull[0];
+        continue;
+      }
+    }
+    break;
+  }
+  return current;
+}
+
 function getEndpointAclConditionPropertyType({
   resolver,
   endpoint,
@@ -130,10 +156,22 @@ function getEndpointAclConditionPropertyType({
     return;
   }
 
+  const leafSchema = unwrapConditionSchema(schema);
+  const zodSchemaName = isReferenceObject(leafSchema) ? resolver.getZodSchemaNameByRef(leafSchema.$ref) : undefined;
+  const rawType = isReferenceObject(leafSchema) ? undefined : (leafSchema.type as string | string[] | undefined);
+  const resolvedType =
+    typeof rawType === "string" && rawType.length > 0
+      ? rawType
+      : Array.isArray(rawType)
+        ? (rawType.find((t): t is string => typeof t === "string" && t !== "null") ?? "unknown")
+        : zodSchemaName
+          ? undefined
+          : "unknown";
+
   return {
     name,
-    type: isReferenceObject(schema) ? undefined : schema.type,
-    zodSchemaName: isReferenceObject(schema) ? resolver.getZodSchemaNameByRef(schema.$ref) : undefined,
+    type: resolvedType,
+    zodSchemaName,
     required,
     info,
     ...(paramName && (nestedPath.length > 0 || paramName !== invalidVariableNameCharactersToCamel(name))

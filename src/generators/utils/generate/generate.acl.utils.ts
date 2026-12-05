@@ -56,7 +56,7 @@ export function getAbilityConditionType(
   tag?: string,
 ) {
   if (!conditionType.zodSchemaName) {
-    return conditionType.type ?? "";
+    return conditionType.type || "unknown";
   }
 
   if (!resolver) {

@@ -673,9 +673,10 @@ impl<'a> Context<'a> {
             index += 1;
         }
         let schema = schema?;
+        let leaf_schema = unwrap_condition_schema(schema);
         let mut result = Map::new();
         result.insert("name".into(), Value::String(name.into()));
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if let Some(reference) = leaf_schema.get("$ref").and_then(Value::as_str) {
             result.insert(
                 "zodSchemaName".into(),
                 Value::String(schema_name(
@@ -683,8 +684,22 @@ impl<'a> Context<'a> {
                     &self.options.schema_suffix,
                 )),
             );
-        } else if let Some(schema_type) = schema.get("type") {
-            result.insert("type".into(), schema_type.clone());
+        } else if let Some(schema_type) = leaf_schema.get("type") {
+            let resolved_type = schema_type
+                .as_str()
+                .filter(|ty| !ty.is_empty())
+                .or_else(|| {
+                    schema_type.as_array().and_then(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|ty| *ty != "null")
+                    })
+                })
+                .unwrap_or("unknown");
+            result.insert("type".into(), Value::String(resolved_type.into()));
+        } else {
+            result.insert("type".into(), Value::String("unknown".into()));
         }
         if let Some(required) = required {
             result.insert("required".into(), Value::Bool(required));
@@ -1480,6 +1495,41 @@ fn capitalize(value: &str) -> String {
         .map(|first| first.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
 }
+fn unwrap_condition_schema(mut schema: &Value) -> &Value {
+    let mut seen = HashSet::default();
+    while schema.get("$ref").is_none() && schema.get("type").is_none() {
+        let ptr = schema as *const Value as usize;
+        if !seen.insert(ptr) {
+            break;
+        }
+        if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+            if all_of.len() == 1 {
+                schema = &all_of[0];
+                continue;
+            }
+        }
+        if let Some(union) = schema
+            .get("anyOf")
+            .or_else(|| schema.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let non_null: Vec<&Value> = union
+                .iter()
+                .filter(|branch| {
+                    branch.get("$ref").is_some()
+                        || branch.get("type").and_then(Value::as_str) != Some("null")
+                })
+                .collect();
+            if non_null.len() == 1 {
+                schema = non_null[0];
+                continue;
+            }
+        }
+        break;
+    }
+    schema
+}
+
 fn is_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
