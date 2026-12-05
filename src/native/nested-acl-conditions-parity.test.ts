@@ -324,6 +324,39 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
       'import { EmployeePermissionsModels } from "../employeePermissions/employeePermissions.models";',
     );
     expect(refAbilityRelative).not.toContain('from "./employeePermissions.models"');
+
+    // Verify modelsInCommon / modelsInModules with splitByTags: app.ability.ts must still import
+    // EmployeePermissionsModels from the tag's models file (never AclModels from ./acl.models).
+    for (const modelMode of [{ modelsInCommon: true }, { modelsInModules: true }] as const) {
+      const proxyFilesRelative = generateCodeFromOpenAPIDoc(refDoc, {
+        ...options,
+        ...modelMode,
+        splitByTags: true,
+        importPath: "relative",
+      });
+      const proxyAbilityRelative = proxyFilesRelative.find(({ fileName }) =>
+        fileName.endsWith("app.ability.ts"),
+      )!.content;
+      expect(proxyAbilityRelative).toContain(
+        'import { EmployeePermissionsModels } from "../employeePermissions/employeePermissions.models";',
+      );
+      expect(proxyAbilityRelative).not.toContain("AclModels");
+      expect(proxyAbilityRelative).not.toContain("./acl.models");
+
+      const proxyFilesTs = generateCodeFromOpenAPIDoc(refDoc, {
+        ...options,
+        ...modelMode,
+        splitByTags: true,
+        importPath: "ts",
+        tsPath: "@/data",
+      });
+      const proxyAbilityTs = proxyFilesTs.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+      expect(proxyAbilityTs).toContain(
+        'import { EmployeePermissionsModels } from "@/data/employeePermissions/employeePermissions.models";',
+      );
+      expect(proxyAbilityTs).not.toContain("AclModels");
+      expect(proxyAbilityTs).not.toContain("./acl.models");
+    }
   });
 
   test("coalesces nullish and nullable ACL conditions with ?? undefined in JS and Rust", () => {
