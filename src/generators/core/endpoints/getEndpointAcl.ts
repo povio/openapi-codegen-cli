@@ -65,6 +65,21 @@ function findPropertySchema(
   return undefined;
 }
 
+function isNullableConditionSchema(schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject): boolean {
+  if (isReferenceObject(schema)) return false;
+  if (schema.nullable === true) return true;
+  const rawType = schema.type as string | string[] | undefined;
+  if (Array.isArray(rawType) && rawType.includes("null")) return true;
+  const union = schema.anyOf ?? schema.oneOf;
+  if (
+    Array.isArray(union) &&
+    union.some((branch) => !isReferenceObject(branch) && (branch.type as string | undefined) === "null")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function unwrapConditionSchema(
   schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject,
 ): OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject {
@@ -157,6 +172,10 @@ function getEndpointAclConditionPropertyType({
   }
 
   const leafSchema = unwrapConditionSchema(schema);
+  const isNullable = isNullableConditionSchema(schema) || isNullableConditionSchema(leafSchema);
+  if (isNullable) {
+    required = false;
+  }
   const zodSchemaName = isReferenceObject(leafSchema) ? resolver.getZodSchemaNameByRef(leafSchema.$ref) : undefined;
   const rawType = isReferenceObject(leafSchema) ? undefined : (leafSchema.type as string | string[] | undefined);
   const resolvedType =

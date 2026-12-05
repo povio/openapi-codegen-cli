@@ -202,14 +202,16 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
 
     // Optional parent query param keeps nested condition optional so `filter?.industryId` typechecks
     expect(clubsAcl).toContain("export const canUsePaginate = (\n  object?: { industryId?: string,  }");
-    expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUsePaginate({ industryId: filter?.industryId } ));");
+    expect(clubsQueries).toContain(
+      "checkAcl(CommonClubsAcl.canUsePaginate({ industryId: filter?.industryId ?? undefined } ));",
+    );
     expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUseGetByClub({ clubId } ));");
     expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUseGetById({ clubId: id } ));");
     expect(transfersQueries).toContain(
       "checkAcl(CommonClubTransfersAcl.canUseCreateRequest({ clubId: data?.sourceClubId } ));",
     );
     expect(transfersQueries).toContain(
-      'checkAcl(CommonClubTransfersAcl.canUseDeepNested({ clubId: data?.nested?.["target-club"] } ));',
+      'checkAcl(CommonClubTransfersAcl.canUseDeepNested({ clubId: data?.nested?.["target-club"] ?? undefined } ));',
     );
   });
 
@@ -285,10 +287,11 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
     expect(acl).toContain("scope?: unknown,");
     expect(ability).toContain("context?: string, scope?: unknown,");
     expect(queries).toContain(
-      "checkAcl(EmployeePermissionsAcl.canUseListPermissions({ context: filter?.context, scope: filter?.scope } ));",
+      "checkAcl(EmployeePermissionsAcl.canUseListPermissions({ context: filter?.context ?? undefined, scope: filter?.scope ?? undefined } ));",
     );
 
-    // Also verify nullable allOf wrapping a $ref component emits the component type (never empty).
+    // Also verify nullable allOf wrapping a $ref component emits the component type (never empty)
+    // and that app.ability.ts imports the tag's models from the right path (never ./<tag>.models).
     const refDoc: OpenAPIV3.Document = {
       ...doc,
       components: {
@@ -304,11 +307,73 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
         },
       },
     };
-    const refFiles = generateCodeFromOpenAPIDoc(refDoc, options);
-    const refAcl = refFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
-    const refAbility = refFiles.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+    const refFilesTs = generateCodeFromOpenAPIDoc(refDoc, { ...options, importPath: "ts", tsPath: "@/data" });
+    const refAcl = refFilesTs.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
+    const refAbilityTs = refFilesTs.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
     expect(refAcl).toContain("context?: EmployeePermissionsModels.PermissionContext,");
     expect(refAcl).toContain("scope?: unknown,");
-    expect(refAbility).toContain("context?: EmployeePermissionsModels.PermissionContext, scope?: unknown,");
+    expect(refAbilityTs).toContain("context?: EmployeePermissionsModels.PermissionContext, scope?: unknown,");
+    expect(refAbilityTs).toContain(
+      'import { EmployeePermissionsModels } from "@/data/employeePermissions/employeePermissions.models";',
+    );
+    expect(refAbilityTs).not.toContain('from "./employeePermissions.models"');
+
+    const refFilesRelative = generateCodeFromOpenAPIDoc(refDoc, { ...options, importPath: "relative" });
+    const refAbilityRelative = refFilesRelative.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+    expect(refAbilityRelative).toContain(
+      'import { EmployeePermissionsModels } from "../employeePermissions/employeePermissions.models";',
+    );
+    expect(refAbilityRelative).not.toContain('from "./employeePermissions.models"');
+  });
+
+  test("coalesces nullish and nullable ACL conditions with ?? undefined in JS and Rust", () => {
+    const nullishOptions: GenerateOptions = {
+      ...options,
+      replaceOptionalWithNullish: true,
+    };
+
+    const doc = buildNestedAclConditionsDoc();
+    // Make CreateTransferRequestDto.sourceClubId required + nullable to verify nullable required properties
+    // become optional in ACL helpers and are coalesced with `?? undefined`.
+    const nullableDoc: OpenAPIV3.Document = {
+      ...doc,
+      components: {
+        ...doc.components,
+        schemas: {
+          ...doc.components?.schemas,
+          CreateTransferRequestDto: {
+            type: "object",
+            required: ["sourceClubId"],
+            properties: {
+              sourceClubId: { type: "string", nullable: true },
+            },
+          },
+        },
+      },
+    };
+
+    const jsFiles = generateCodeFromOpenAPIDoc(nullableDoc, nullishOptions);
+    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(nullableDoc), false, nullishOptions);
+
+    expect(nativeFiles).toEqual(jsFiles);
+
+    const clubsQueries = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubs.queries.ts"))!.content;
+    const transfersAcl = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubTransfers.acl.ts"))!.content;
+    const transfersQueries = jsFiles.find(({ fileName }) =>
+      fileName.endsWith("commonClubTransfers.queries.ts"),
+    )!.content;
+
+    // Optional top-level query param coalesces null -> undefined when replaceOptionalWithNullish is true
+    expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUseGetByClub({ clubId: clubId ?? undefined } ));");
+    // Required path param stays untouched
+    expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUseGetById({ clubId: id } ));");
+    // Required + nullable body property becomes optional in ACL helper and coalesces null -> undefined
+    expect(transfersAcl).toContain("export const canUseCreateRequest = (\n  object?: { clubId?: string,  }");
+    expect(transfersQueries).toContain(
+      "checkAcl(CommonClubTransfersAcl.canUseCreateRequest({ clubId: data?.sourceClubId ?? undefined } ));",
+    );
+    expect(transfersQueries).toContain(
+      'checkAcl(CommonClubTransfersAcl.canUseDeepNested({ clubId: data?.nested?.["target-club"] ?? undefined } ));',
+    );
   });
 });

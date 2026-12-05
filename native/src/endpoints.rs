@@ -674,6 +674,9 @@ impl<'a> Context<'a> {
         }
         let schema = schema?;
         let leaf_schema = unwrap_condition_schema(schema);
+        if is_nullable_condition_schema(schema) || is_nullable_condition_schema(leaf_schema) {
+            required = Some(false);
+        }
         let mut result = Map::new();
         result.insert("name".into(), Value::String(name.into()));
         if let Some(reference) = leaf_schema.get("$ref").and_then(Value::as_str) {
@@ -1495,6 +1498,36 @@ fn capitalize(value: &str) -> String {
         .map(|first| first.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
 }
+fn is_nullable_condition_schema(schema: &Value) -> bool {
+    if schema.get("$ref").is_some() {
+        return false;
+    }
+    if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if schema
+        .get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("null")))
+    {
+        return true;
+    }
+    if schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+        .is_some_and(|union| {
+            union.iter().any(|branch| {
+                branch.get("$ref").is_none()
+                    && branch.get("type").and_then(Value::as_str) == Some("null")
+            })
+        })
+    {
+        return true;
+    }
+    false
+}
+
 fn unwrap_condition_schema(mut schema: &Value) -> &Value {
     let mut seen = HashSet::default();
     while schema.get("$ref").is_none() && schema.get("type").is_none() {

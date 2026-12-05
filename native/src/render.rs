@@ -4786,7 +4786,7 @@ fn render_query_hook_native(
         lines.push(format!(
             "{}checkAcl({acl_namespace}.canUse{cap}({}));",
             if infinite { "      " } else { "    " },
-            acl_args(endpoint)
+            acl_args(endpoint, options)
         ));
         lines.push(format!(
             "      return {options_name}({call_args}).queryFn({{ {}signal }});",
@@ -4813,7 +4813,7 @@ fn format_nested_access(root: &str, nested_path: &[&str]) -> String {
     expr
 }
 
-fn acl_args(endpoint: &Value) -> String {
+fn acl_args(endpoint: &Value, options: &GenerateOptions) -> String {
     let Some(conditions) = endpoint
         .pointer("/acl/0/conditionsTypes")
         .and_then(Value::as_array)
@@ -4859,7 +4859,18 @@ fn acl_args(endpoint: &Value) -> String {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let expr = format_nested_access(&root_param, &nested);
+        let base_expr = format_nested_access(&root_param, &nested);
+        let is_required = condition
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let needs_undefined_coalesce =
+            !is_required && (!nested.is_empty() || options.replace_optional_with_nullish);
+        let expr = if needs_undefined_coalesce {
+            format!("{base_expr} ?? undefined")
+        } else {
+            base_expr
+        };
         if expr == key {
             entries.push(key);
         } else {
@@ -5270,7 +5281,7 @@ fn render_mutation_native(
     if has_acl {
         lines.push(format!(
             "      checkAcl({acl_namespace}.canUse{cap}({}));",
-            acl_args(endpoint)
+            acl_args(endpoint, options)
         ));
     }
     if media_upload {
