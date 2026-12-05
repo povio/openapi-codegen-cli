@@ -212,4 +212,103 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
       'checkAcl(CommonClubTransfersAcl.canUseDeepNested({ clubId: data?.nested?.["target-club"] } ));',
     );
   });
+
+  test("resolves nullable allOf and composite untyped ACL conditions without emitting empty types", () => {
+    const doc: OpenAPIV3.Document = {
+      openapi: "3.0.3",
+      info: { title: "Nullable AllOf ACL Conditions", version: "1.0.0" },
+      paths: {
+        "/employees/permissions": {
+          get: {
+            tags: ["employeePermissions"],
+            operationId: "listPermissions",
+            "x-acl": [
+              {
+                action: "Read",
+                subject: "Permission",
+                conditions: {
+                  context: "$.filter.context",
+                  scope: "$.filter.scope",
+                },
+              },
+            ],
+            parameters: [
+              {
+                name: "filter",
+                in: "query",
+                required: false,
+                schema: {
+                  nullable: true,
+                  allOf: [{ $ref: "#/components/schemas/EmployeePermissionFilterDto" }],
+                },
+              },
+            ],
+            responses: {
+              "200": {
+                description: "OK",
+                content: { "application/json": { schema: { type: "array", items: { type: "string" } } } },
+              },
+              "403": { description: "Forbidden" },
+            },
+          } as unknown as OpenAPIV3.OperationObject,
+        },
+      },
+      components: {
+        schemas: {
+          EmployeePermissionFilterDto: {
+            type: "object",
+            properties: {
+              context: {
+                anyOf: [{ type: "string" }, { type: "null" }],
+              } as unknown as OpenAPIV3.SchemaObject,
+              scope: {
+                anyOf: [{ type: "string" }, { type: "number" }],
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const jsFiles = generateCodeFromOpenAPIDoc(doc, options);
+    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(doc), false, options);
+
+    expect(nativeFiles).toEqual(jsFiles);
+
+    const acl = jsFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
+    const ability = jsFiles.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+    const queries = jsFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.queries.ts"))!.content;
+
+    expect(acl).not.toContain("context?: ,");
+    expect(acl).not.toContain("scope?: ,");
+    expect(acl).toContain("context?: string,");
+    expect(acl).toContain("scope?: unknown,");
+    expect(ability).toContain("context?: string, scope?: unknown,");
+    expect(queries).toContain(
+      "checkAcl(EmployeePermissionsAcl.canUseListPermissions({ context: filter?.context, scope: filter?.scope } ));",
+    );
+
+    // Also verify nullable allOf wrapping a $ref component emits the component type (never empty).
+    const refDoc: OpenAPIV3.Document = {
+      ...doc,
+      components: {
+        schemas: {
+          PermissionContext: { type: "string", enum: ["global", "club"] },
+          EmployeePermissionFilterDto: {
+            type: "object",
+            properties: {
+              context: { nullable: true, allOf: [{ $ref: "#/components/schemas/PermissionContext" }] },
+              scope: { anyOf: [{ type: "string" }, { type: "number" }] },
+            },
+          },
+        },
+      },
+    };
+    const refFiles = generateCodeFromOpenAPIDoc(refDoc, options);
+    const refAcl = refFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
+    const refAbility = refFiles.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+    expect(refAcl).toContain("context?: EmployeePermissionsModels.PermissionContext,");
+    expect(refAcl).toContain("scope?: unknown,");
+    expect(refAbility).toContain("context?: EmployeePermissionsModels.PermissionContext, scope?: unknown,");
+  });
 });
