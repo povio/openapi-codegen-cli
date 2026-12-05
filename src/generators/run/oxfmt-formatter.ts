@@ -11,7 +11,14 @@ import { GenerateOptions } from "@/generators/types/options";
 const execFileAsync = promisify(execFile);
 
 const CONFIG_FILE_NAMES = [".oxfmtrc.json"];
-const BUN_CONFIG_FILE_NAMES = [".oxfmtrc.json", "bunfig.toml"];
+const BUN_CONFIG_FILE_NAMES = [
+  ".oxfmtrc.json",
+  ".oxfmtrc.jsonc",
+  "oxfmt.config.js",
+  "oxfmt.config.mjs",
+  "oxfmt.config.ts",
+  "bunfig.toml",
+];
 /** Keys of .oxfmtrc.json that select files rather than describe formatting. */
 const NON_FORMAT_KEYS = new Set(["$schema", "ignorePatterns", "overrides"]);
 const BUN_FMT_BATCH_SIZE = 1000;
@@ -105,6 +112,7 @@ function createBunFormatter(resolvedOutput: string): ProjectFormatter {
   const configSignature = configPath
     ? `${path.basename(configPath)}:${fs.readFileSync(configPath, "utf-8")}`
     : "default";
+  const configArgs = configPath && path.basename(configPath) !== "bunfig.toml" ? ["--config", configPath] : [];
 
   return {
     fingerprint: `bun-fmt:${configSignature}`,
@@ -113,7 +121,7 @@ function createBunFormatter(resolvedOutput: string): ProjectFormatter {
       const absolutePaths = writtenPaths.map((filePath) => path.resolve(filePath));
       for (let i = 0; i < absolutePaths.length; i += BUN_FMT_BATCH_SIZE) {
         const batch = absolutePaths.slice(i, i + BUN_FMT_BATCH_SIZE);
-        await execFileAsync("bun", ["fmt", "--no-script", ...batch], { cwd: configDir });
+        await execFileAsync("bun", ["fmt", "--no-script", ...configArgs, ...batch], { cwd: configDir });
       }
     },
   };

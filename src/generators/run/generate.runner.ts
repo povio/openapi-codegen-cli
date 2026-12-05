@@ -20,33 +20,44 @@ type GenerateStats = {
 export async function runGenerate({
   fileConfig,
   params,
+  openApiDoc: providedOpenApiDoc,
   formatGeneratedFile,
   onAfterWrite,
   profiler = new Profiler(process.env.OPENAPI_CODEGEN_PROFILE === "1"),
 }: {
   fileConfig?: Partial<GenerateOptions> | null;
   params?: ConfigParams;
+  openApiDoc?: OpenAPIV3.Document;
   formatGeneratedFile?: GenerateFileFormatter;
   onAfterWrite?: GenerateAfterWriteHook;
   profiler?: Profiler;
 }) {
   const config = profiler.runSync("config.resolve", () => resolveConfig({ fileConfig, params: params ?? {} }));
   const useNative = shouldUseNativeCodegen();
-  const isJson = path.extname(new URL(config.input, "file://").pathname).toLowerCase() === ".json";
-  const useRawNativeInput = useNative && (isJson || typeof Bun === "undefined");
-  let nativeInput = useRawNativeInput
-    ? await getRawOpenApiSource(config.input, profiler)
-    : await getOpenApiSource(config.input, profiler);
-  if (useNative && !useRawNativeInput) {
-    const document = "document" in nativeInput ? nativeInput.document : undefined;
+  let nativeInput: { source: string; yaml: boolean; document?: OpenAPIV3.Document };
+  if (providedOpenApiDoc) {
     nativeInput = {
-      ...nativeInput,
-      source: profiler.runSync("openapi.serialize", () => JSON.stringify(document)),
+      source: profiler.runSync("openapi.serialize", () => JSON.stringify(providedOpenApiDoc)),
       yaml: false,
+      document: providedOpenApiDoc,
     };
+  } else {
+    const isJson = path.extname(new URL(config.input, "file://").pathname).toLowerCase() === ".json";
+    const useRawNativeInput = useNative && (isJson || typeof Bun === "undefined");
+    nativeInput = useRawNativeInput
+      ? await getRawOpenApiSource(config.input, profiler)
+      : await getOpenApiSource(config.input, profiler);
+    if (useNative && !useRawNativeInput) {
+      const document = "document" in nativeInput ? nativeInput.document : undefined;
+      nativeInput = {
+        ...nativeInput,
+        source: profiler.runSync("openapi.serialize", () => JSON.stringify(document)),
+        yaml: false,
+      };
+    }
   }
   const openApiDoc =
-    "document" in nativeInput ? (nativeInput.document as OpenAPIV3.Document) : ({} as OpenAPIV3.Document);
+    "document" in nativeInput && nativeInput.document ? nativeInput.document : ({} as OpenAPIV3.Document);
   const outputExists = fs.existsSync(config.output);
   // A plugin's own formatter wins; otherwise format like the project's oxfmt / `bun fmt`.
   const projectFormatter =

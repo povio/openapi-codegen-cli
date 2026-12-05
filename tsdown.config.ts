@@ -15,6 +15,7 @@ export default defineConfig([
       "./src/vite.ts",
       "./src/metro.ts",
       "./src/tiny.ts",
+      "./src/robodev.ts",
       "./src/acl.ts",
       "./src/zod.ts",
       "./src/native.ts",
