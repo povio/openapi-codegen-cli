@@ -91,7 +91,8 @@ export function getAclData({
 
   const modelsImports = getModelsImports({
     resolver,
-    tag: importFromTag,
+    tag,
+    importFromTag,
     zodSchemasAsTypes: getUniqueArray(aclZodSchemas),
   });
 
