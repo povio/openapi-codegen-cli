@@ -223,7 +223,7 @@ The Bun and Node.js CLIs and the Vite and Metro plugins generate code with the b
 
 The native core caches up to two successful compilations per process within a 32 MiB estimated retained-memory budget. Reuse requires identical source text, YAML mode, and complete options JSON; returned objects remain independent. The cache is shared across Node workers and cleared when the last addon environment closes. It benefits repeated generation in long-running hosts such as Vite with `incremental: false`; with `incremental` (the default), unchanged inputs are skipped before compiling, so generation does not use the cache. Set `OPENAPI_CODEGEN_NATIVE_CACHE=0` to disable it for profiling. Concurrent misses may compile independently; failures and oversized results are not retained.
 
-Release packages include native binaries for Linux x64, macOS arm64, and Windows x64. Build a binary for the current platform with `bun run build:native`.
+Release packages include native binaries for Linux x64, macOS arm64, and Windows x64. Build a binary for the current platform with `bun run build:native`. Local builds use a quick-to-compile optimized profile; set `OPENAPI_NATIVE_BUILD_PROFILE=release` for the fat-LTO profile used for published binaries, or `dev` for an unoptimized build.
 
 Runner integration tests cover input/output, stale-file cleanup, unchanged files, and incremental runs. The configuration tests render every layout combination and representative values of every other option, and load generated models for every layout to check runtime references.
 
