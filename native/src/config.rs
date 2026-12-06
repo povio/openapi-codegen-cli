@@ -86,7 +86,8 @@ impl<'de> Deserialize<'de> for MutationScope {
         Ok(match value {
             crate::json::Value::Bool(true) => Self::All,
             crate::json::Value::Object(object) => {
-                if let Some(include) = object.get("include").and_then(crate::json::Value::as_array) {
+                if let Some(include) = object.get("include").and_then(crate::json::Value::as_array)
+                {
                     Self::Include(
                         include
                             .iter()

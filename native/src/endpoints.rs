@@ -905,9 +905,10 @@ impl<'a> Context<'a> {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            endpoint
-                .validation_errors
-                .push(ValidationError::new("multiple-success-status-codes", message));
+            endpoint.validation_errors.push(ValidationError::new(
+                "multiple-success-status-codes",
+                message,
+            ));
         }
         let (acl, missing_conditions) = self.endpoint_acl(operation, &endpoint);
         endpoint.acl = acl;
@@ -916,9 +917,10 @@ impl<'a> Context<'a> {
                 "Condition property {name} is not found in parameters or body in operation {}",
                 operation_descriptor(operation, &endpoint)
             );
-            endpoint
-                .validation_errors
-                .push(ValidationError::new("missing-acl-condition-property", message));
+            endpoint.validation_errors.push(ValidationError::new(
+                "missing-acl-condition-property",
+                message,
+            ));
         }
         let requires_authorization = operation
             .get("security")
@@ -986,7 +988,11 @@ impl<'a> Context<'a> {
         (Some(rules), missing)
     }
 
-    fn find_property_schema<'b>(&'b self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)> {
+    fn find_property_schema<'b>(
+        &'b self,
+        schema: &'b Value,
+        key: &str,
+    ) -> Option<(&'b Value, bool)> {
         let resolved = self.resolve(schema).unwrap_or(schema);
         let object = resolved.as_object()?;
         if let Some(property) = object.get("properties").and_then(|props| props.get(key)) {
@@ -1006,7 +1012,12 @@ impl<'a> Context<'a> {
         None
     }
 
-    fn acl_condition(&self, name: &str, acl: &[Value], endpoint: &Endpoint<'_>) -> Option<AclCondition> {
+    fn acl_condition(
+        &self,
+        name: &str,
+        acl: &[Value],
+        endpoint: &Endpoint<'_>,
+    ) -> Option<AclCondition> {
         let condition_path = acl
             .first()?
             .pointer(&format!("/conditions/{name}"))?
@@ -1060,7 +1071,11 @@ impl<'a> Context<'a> {
             required = body_object.get("required").and_then(Value::as_bool);
             info = Some(format!(
                 "{} data",
-                if endpoint.is_get() { "query" } else { "mutation" }
+                if endpoint.is_get() {
+                    "query"
+                } else {
+                    "mutation"
+                }
             ));
             if segments
                 .first()
@@ -1398,9 +1413,7 @@ impl<'a> Context<'a> {
             return;
         }
         if let (Some(domain), Some(code)) = (
-            current
-                .get("x-domain-error-domain")
-                .and_then(Value::as_str),
+            current.get("x-domain-error-domain").and_then(Value::as_str),
             current
                 .pointer("/properties/code/enum/0")
                 .filter(|value| value.is_number() || value.is_string()),
@@ -1972,7 +1985,10 @@ fn path_param_name(name: &str) -> String {
         .replace('#', "_")
 }
 /// Adds a string parameter for each `:name` in the path no parameter declares; returns their names.
-fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParameter<'_>>) -> Vec<String> {
+fn add_missing_path_parameters(
+    path: &str,
+    parameters: &mut Vec<EndpointParameter<'_>>,
+) -> Vec<String> {
     let names: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
     let mut missing = Vec::new();
     let bytes = path.as_bytes();
@@ -2028,7 +2044,10 @@ mod tests {
             ("-list", "list"),
             ("Items.list", "ItemsList"),
         ] {
-            assert_eq!(invalid_variable_name_characters_to_camel(operation_id), expected);
+            assert_eq!(
+                invalid_variable_name_characters_to_camel(operation_id),
+                expected
+            );
         }
     }
 

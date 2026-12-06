@@ -504,7 +504,9 @@ impl<'de> Deserialize<'de> for Value {
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
                 struct MapKey(String);
                 impl<'de> Deserialize<'de> for MapKey {
-                    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    fn deserialize<D: Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
                         struct KeyVisitor;
                         impl Visitor<'_> for KeyVisitor {
                             type Value = MapKey;

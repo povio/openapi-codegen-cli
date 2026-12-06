@@ -237,8 +237,7 @@ pub fn generate_files(
         }
         result
     } else {
-        let compiled =
-            compile_data_with_options(source, yaml, options_json, Some(&options), true)?;
+        let compiled = compile_data_with_options(source, yaml, options_json, Some(&options), true)?;
         let after_compile = started.elapsed();
         let result = files::generate_files(compiled.data, &options, &write)
             .map_err(|error| Error::new(Status::GenericFailure, error))?;
@@ -899,14 +898,23 @@ fn compile_data_with_options(
             crate::json::to_value(&resolver.ordered_dependencies).unwrap()
         },
     );
-    data.insert("renderedModels".into(), Value::Object(Box::new(rendered_models)));
+    data.insert(
+        "renderedModels".into(),
+        Value::Object(Box::new(rendered_models)),
+    );
     data.insert(
         "renderedEndpoints".into(),
         Value::Object(Box::new(rendered_endpoints)),
     );
-    data.insert("renderedQueries".into(), Value::Object(Box::new(rendered_queries)));
+    data.insert(
+        "renderedQueries".into(),
+        Value::Object(Box::new(rendered_queries)),
+    );
     data.insert("renderedAcl".into(), Value::Object(Box::new(rendered_acl)));
-    data.insert("renderedShared".into(), Value::Object(Box::new(rendered_shared)));
+    data.insert(
+        "renderedShared".into(),
+        Value::Object(Box::new(rendered_shared)),
+    );
     data.insert("renderedComplete".into(), Value::Bool(rendered_complete));
     data.insert(
         "renderedTags".into(),

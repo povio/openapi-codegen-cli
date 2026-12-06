@@ -46,9 +46,11 @@ export async function runGenerate({
   }
 
   const isJson = isJsonInput(config.input);
-  // Bun's YAML parser beats the native one; hand the native core JSON instead.
+  // Bun's YAML parser beats the native one; hand the native core JSON instead. A document that
+  // looks like JSON (an extensionless URL such as `/docs-json`) goes straight to the native core,
+  // which parses it as JSON and falls back to YAML.
   const nativeInput =
-    !isJson && typeof Bun !== "undefined"
+    !isJson && typeof Bun !== "undefined" && !looksLikeJson(source)
       ? {
           source: profiler.runSync("openapi.serialize", () => JSON.stringify(Bun.YAML.parse(source))),
           yaml: false,
@@ -108,6 +110,10 @@ export async function getOpenApiSource(input: string) {
 
 function isJsonInput(input: string) {
   return path.extname(new URL(input, "file://").pathname).toLowerCase() === ".json";
+}
+
+function looksLikeJson(source: string) {
+  return /^\uFEFF?\s*\{/.test(source);
 }
 
 async function readOpenApiSource(input: string) {
