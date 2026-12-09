@@ -46,11 +46,11 @@ export async function runGenerate({
   }
 
   const isJson = isJsonInput(config.input);
-  // Bun's YAML parser beats the native one; hand the native core JSON instead. A document that
-  // looks like JSON (an extensionless URL such as `/docs-json`) goes straight to the native core,
-  // which parses it as JSON and falls back to YAML.
+  // The native core parses YAML on all cores. Anchors and aliases keep it on one, and there
+  // Bun's YAML parser is quicker: hand the native core JSON instead. A document that looks like
+  // JSON (an extensionless URL such as `/docs-json`) goes to the native core as it is.
   const nativeInput =
-    !isJson && typeof Bun !== "undefined" && !looksLikeJson(source)
+    !isJson && typeof Bun !== "undefined" && !looksLikeJson(source) && mayHaveYamlAnchors(source)
       ? {
           source: profiler.runSync("openapi.serialize", () => JSON.stringify(Bun.YAML.parse(source))),
           yaml: false,
@@ -110,6 +110,11 @@ export async function getOpenApiSource(input: string) {
 
 function isJsonInput(input: string) {
   return path.extname(new URL(input, "file://").pathname).toLowerCase() === ".json";
+}
+
+/** Mirrors the native check: `&name` at the start of a node may define an anchor. */
+function mayHaveYamlAnchors(source: string) {
+  return /(?:^|[ \t\n\r[{,])&\S/.test(source);
 }
 
 function looksLikeJson(source: string) {

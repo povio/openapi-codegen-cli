@@ -15,7 +15,7 @@ pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::er
         {
             return Ok(document);
         }
-        return Ok(serde_yaml::from_str(source)?);
+        return crate::yaml::parse(source);
     }
     parse_json(source)
 }

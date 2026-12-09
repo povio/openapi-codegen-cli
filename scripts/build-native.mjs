@@ -18,7 +18,7 @@ if (command === "cargo" && existsSync(brewRustup)) {
 // "fast" (default): optimized, no LTO, incremental. "release": fat LTO, used for published
 // binaries. "dev": unoptimized, quickest to compile.
 const profile =
-  process.env.OPENAPI_NATIVE_BUILD_PROFILE ?? (process.env.OPENAPI_NATIVE_FAST_BUILD === "1" ? "dev" : "fast");
+  process.env.OPENAPI_NATIVE_BUILD_PROFILE || (process.env.OPENAPI_NATIVE_FAST_BUILD === "1" ? "dev" : "fast");
 if (!["fast", "release", "dev"].includes(profile)) {
   console.error(`Unknown OPENAPI_NATIVE_BUILD_PROFILE "${profile}". Use "fast", "release", or "dev".`);
   process.exit(1);

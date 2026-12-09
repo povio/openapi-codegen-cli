@@ -8,6 +8,7 @@ mod openapi;
 mod render;
 mod render_pool;
 mod resolver;
+mod yaml;
 mod zod;
 
 use crate::json::Value;
