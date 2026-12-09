@@ -56,7 +56,7 @@ export function getAbilityConditionType(
   tag?: string,
 ) {
   if (!conditionType.zodSchemaName) {
-    return conditionType.type ?? "";
+    return conditionType.type || "unknown";
   }
 
   if (!resolver) {
@@ -66,7 +66,12 @@ export function getAbilityConditionType(
   return getImportedZodSchemaInferedTypeName(resolver, conditionType.zodSchemaName, tag, tag);
 }
 
-export function getAclData({ resolver, data, tag }: GenerateTypeParams) {
+export function getAclData({
+  resolver,
+  data,
+  tag,
+  importFromTag = tag,
+}: GenerateTypeParams & { importFromTag?: string }) {
   const endpoints = data.get(tag)?.endpoints.filter(({ acl }) => acl && acl.length > 0);
   if (!endpoints || endpoints.length === 0) {
     return;
@@ -87,6 +92,7 @@ export function getAclData({ resolver, data, tag }: GenerateTypeParams) {
   const modelsImports = getModelsImports({
     resolver,
     tag,
+    importFromTag,
     zodSchemasAsTypes: getUniqueArray(aclZodSchemas),
   });
 
@@ -99,7 +105,7 @@ export const getAppAbilitiesType = ({ resolver, data }: Omit<GenerateTypeParams,
   let hasAdditionalAbilityImports = false;
 
   data.forEach((_, tag) => {
-    const aclData = getAclData({ resolver, data, tag });
+    const aclData = getAclData({ resolver, data, tag, importFromTag: "acl" });
     if (!aclData) {
       return;
     }
@@ -169,7 +175,11 @@ export function renderAclCheckCall(
             const key = invalidVariableNameCharactersToCamel(condition.name);
             const rootParam = condition.paramName ?? key;
             const resolvedRoot = replacements?.[rootParam] ?? rootParam;
-            const expr = formatNestedAccess(resolvedRoot, condition.nestedPath ?? []);
+            const nestedPath = condition.nestedPath ?? [];
+            const baseExpr = formatNestedAccess(resolvedRoot, nestedPath);
+            const needsUndefinedCoalesce =
+              !condition.required && (nestedPath.length > 0 || resolver.options.replaceOptionalWithNullish === true);
+            const expr = needsUndefinedCoalesce ? `${baseExpr} ?? undefined` : baseExpr;
             return expr === key ? key : `${key}: ${expr}`;
           })
           .join(", ")} } `

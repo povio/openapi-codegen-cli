@@ -45,6 +45,10 @@
       "types": "./dist/tiny.d.mts",
       "import": "./dist/tiny.mjs"
     },
+    "./robodev": {
+      "types": "./dist/robodev.d.mts",
+      "import": "./dist/robodev.mjs"
+    },
     "./generator": {
       "types": "./dist/generator.d.mts",
       "import": "./dist/generator.mjs"

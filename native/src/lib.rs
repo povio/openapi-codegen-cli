@@ -196,6 +196,7 @@ pub struct NativeFilesResult {
     pub hashes: Vec<String>,
     pub changed_names: Vec<String>,
     pub changed_contents: Vec<String>,
+    pub written_names: Vec<String>,
     pub written: u32,
     pub elapsed_micros: i64,
 }
@@ -259,6 +260,7 @@ pub fn generate_files(
             hashes: generated.hashes,
             changed_names: generated.changed_names,
             changed_contents: generated.changed_contents,
+            written_names: generated.written_names,
             written: generated.written,
             elapsed_micros,
         },
@@ -268,6 +270,7 @@ pub fn generate_files(
             hashes: Vec::new(),
             changed_names: Vec::new(),
             changed_contents: Vec::new(),
+            written_names: Vec::new(),
             written: 0,
             elapsed_micros,
         },
@@ -459,7 +462,13 @@ fn compile_rendered_files(
                                                 options,
                                             )
                                         },
-                                        || render::render_shared(render_endpoints, options),
+                                        || {
+                                            render::render_shared(
+                                                render_endpoints,
+                                                &schema_owners,
+                                                options,
+                                            )
+                                        },
                                     )
                                 },
                             )
@@ -778,7 +787,13 @@ fn compile_data_with_options(
                                                 options,
                                             )
                                         },
-                                        || render::render_shared(render_endpoints, options),
+                                        || {
+                                            render::render_shared(
+                                                render_endpoints,
+                                                &schema_owners,
+                                                options,
+                                            )
+                                        },
                                     )
                                 },
                             )

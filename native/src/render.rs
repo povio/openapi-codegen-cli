@@ -3097,7 +3097,11 @@ pub fn render_acl(
     rendered
 }
 
-pub fn render_shared(endpoints: &[Endpoint], options: &GenerateOptions) -> Map<String, Value> {
+pub fn render_shared(
+    endpoints: &[Endpoint],
+    schema_owners: &Map<String, Value>,
+    options: &GenerateOptions,
+) -> Map<String, Value> {
     let mut rendered = Map::new();
     rendered.insert(
         "queryModules".into(),
@@ -3106,9 +3110,10 @@ pub fn render_shared(endpoints: &[Endpoint], options: &GenerateOptions) -> Map<S
     if let Some(content) = render_domain_errors(endpoints, options) {
         rendered.insert("domainErrors".into(), Value::String(content));
     }
-    if let Some(content) = render_app_acl(endpoints) {
-        rendered.insert("appAcl".into(), Value::String(content));
-    }
+    rendered.insert(
+        "appAcl".into(),
+        Value::String(render_app_acl(endpoints, schema_owners, options)),
+    );
     rendered
 }
 
@@ -3189,83 +3194,233 @@ fn render_query_modules(endpoints: &[Endpoint], options: &GenerateOptions) -> St
     lines.join("\n")
 }
 
-fn render_app_acl(endpoints: &[Endpoint]) -> Option<String> {
-    let mut by_tag: IndexMap<&str, Vec<&Endpoint>> = IndexMap::default();
-    for endpoint in endpoints.iter().filter(|endpoint| endpoint.has_acl()) {
-        let tag = endpoint.tag().unwrap_or_default();
-        by_tag.entry(tag).or_default().push(endpoint);
+/// An import of model types into an ACL file.
+struct AclModelsImport {
+    from: String,
+    /// The models namespace (`tsNamespaces`), imported as a value binding.
+    bindings: Vec<String>,
+    type_bindings: Vec<String>,
+    /// Rendered as `import type { ... }`; cleared when imports of several tags are merged.
+    type_only: bool,
+}
+
+impl AclModelsImport {
+    fn render(&self) -> String {
+        let type_prefix = if self.type_only { "" } else { "type " };
+        let names = self
+            .bindings
+            .iter()
+            .cloned()
+            .chain(
+                self.type_bindings
+                    .iter()
+                    .map(|binding| format!("{type_prefix}{binding}")),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "import{} {{ {names} }} from \"{}\";",
+            if self.type_only { " type" } else { "" },
+            self.from
+        )
     }
-    let acl_endpoints: Vec<&Endpoint> = by_tag.into_values().flatten().collect();
-    if acl_endpoints.is_empty() {
-        // Without ACL rules the TypeScript renderer still emits an untyped ability.
-        return Some(
-            "import type { Ability, AbilityTuple, Subject } from \"@casl/ability\";\n\n\
-             export type AppAbilities = AbilityTuple<string, Subject>;\n\n\
-             export type AppAbility = Ability<AppAbilities>;"
-                .into(),
-        );
-    }
-    // Named schema conditions need the full TypeScript import merger for uncommon configurations.
-    if acl_endpoints
-        .iter()
-        .flat_map(|endpoint| endpoint.acl_conditions())
-        .any(|condition| condition.zod_schema_name.is_some())
-    {
-        return None;
-    }
-    let additional = acl_endpoints
-        .iter()
-        .any(|endpoint| endpoint.first_acl().is_some_and(|acl| acl.has_conditions()));
-    let mut actions: IndexMap<&str, IndexSet<String>> = IndexMap::default();
-    for endpoint in acl_endpoints {
-        let Some(action) = endpoint.first_acl().and_then(|acl| acl.action()) else {
-            continue;
-        };
-        let subject = endpoint
-            .first_acl()
-            .and_then(|acl| acl.subject())
-            .unwrap_or_default();
-        let subjects = actions.entry(action).or_default();
-        subjects.insert(format!("\"{subject}\""));
-        let mut conditions: Vec<&AclCondition> = endpoint.acl_conditions().collect();
-        conditions.sort_by_key(|condition| condition.name.as_str());
-        if !conditions.is_empty() {
-            let fields = conditions
-                .iter()
-                .map(|condition| {
-                    let name = condition.name.as_str();
-                    let optional = if condition.required.unwrap_or(false) {
-                        ""
-                    } else {
-                        "?"
-                    };
-                    let ty = condition
-                        .schema_type
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    format!("{name}{optional}: {ty},")
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            subjects.insert(format!("ForcedSubject<\"{subject}\"> & {{ {fields} }}"));
+}
+
+/// Where the model types of ACL conditions live and how they are named.
+struct AclModels<'a> {
+    schema_owners: &'a Map<String, Value>,
+    options: &'a GenerateOptions,
+    model_suffix: &'a str,
+}
+
+impl<'a> AclModels<'a> {
+    fn new(schema_owners: &'a Map<String, Value>, options: &'a GenerateOptions) -> Self {
+        let model_suffix = options
+            .configs
+            .get("models")
+            .map(|config| config.namespace_suffix.as_str())
+            .unwrap_or("Models");
+        Self {
+            schema_owners,
+            options,
+            model_suffix,
         }
     }
+
+    /// The tag whose models file exports the schema for code generated for `tag`. Proxy model
+    /// files re-export every schema a tag uses, so there it is the tag itself.
+    fn owner(&self, schema: &str, tag: &str) -> String {
+        let options = self.options;
+        if (options.models_in_common || options.models_in_modules) && options.split_by_tags {
+            return tag.to_string();
+        }
+        self.schema_owners
+            .get(base_schema_name(schema))
+            .and_then(Value::as_str)
+            .unwrap_or(tag)
+            .to_string()
+    }
+
+    fn condition_type(&self, condition: &AclCondition, tag: &str) -> String {
+        let namespace = match condition.zod_schema_name.as_deref() {
+            Some(schema) if self.options.ts_namespaces => {
+                format!(
+                    "{}{}",
+                    capitalize(&self.owner(schema, tag)),
+                    self.model_suffix
+                )
+            }
+            _ => String::new(),
+        };
+        condition_type(condition, &namespace, self.options)
+    }
+
+    /// The model imports of one tag's ACL conditions, for a file in the `import_from` directory.
+    fn imports(
+        &self,
+        tag: &str,
+        endpoints: &[&Endpoint],
+        import_from: &str,
+    ) -> Vec<AclModelsImport> {
+        let options = self.options;
+        let models_file = output_suffix(options, "models", "models");
+        let mut imports: IndexMap<String, AclModelsImport> = IndexMap::default();
+        for endpoint in endpoints {
+            for schema in endpoint
+                .acl_conditions()
+                .filter_map(|condition| condition.zod_schema_name.as_deref())
+            {
+                let owner = self.owner(schema, tag);
+                let owner_file = decapitalize(&owner);
+                let from = if owner == import_from {
+                    format!("./{owner_file}.{models_file}")
+                } else {
+                    format!(
+                        "{}{owner_file}/{owner_file}.{models_file}",
+                        import_root(options)
+                    )
+                };
+                let binding = if options.ts_namespaces {
+                    format!("{}{}", capitalize(&owner), self.model_suffix)
+                } else {
+                    remove_suffix(schema, &options.schema_suffix)
+                };
+                let import = imports.entry(owner).or_insert_with(|| AclModelsImport {
+                    from,
+                    bindings: Vec::new(),
+                    type_bindings: Vec::new(),
+                    type_only: !options.ts_namespaces,
+                });
+                let names = if options.ts_namespaces {
+                    &mut import.bindings
+                } else {
+                    &mut import.type_bindings
+                };
+                if !names.contains(&binding) {
+                    names.push(binding);
+                }
+            }
+        }
+        imports.into_values().collect()
+    }
+}
+
+fn render_app_acl(
+    endpoints: &[Endpoint],
+    schema_owners: &Map<String, Value>,
+    options: &GenerateOptions,
+) -> String {
+    let mut by_tag: IndexMap<&str, Vec<&Endpoint>> = IndexMap::default();
+    for endpoint in endpoints.iter().filter(|endpoint| endpoint.has_acl()) {
+        let tag = endpoint.tag_or(&options.default_tag);
+        by_tag.entry(tag).or_default().push(endpoint);
+    }
+    if by_tag.is_empty() {
+        // Without ACL rules the ability is untyped.
+        return "import type { Ability, AbilityTuple, Subject } from \"@casl/ability\";\n\n\
+             export type AppAbilities = AbilityTuple<string, Subject>;\n\n\
+             export type AppAbility = Ability<AppAbilities>;"
+            .into();
+    }
+    let models = AclModels::new(schema_owners, options);
+
+    let mut additional = false;
+    let mut imports: IndexMap<String, AclModelsImport> = IndexMap::default();
+    let mut actions: IndexMap<&str, IndexSet<String>> = IndexMap::default();
+    for (tag, tag_endpoints) in &by_tag {
+        additional |= tag_endpoints
+            .iter()
+            .any(|endpoint| endpoint.first_acl().is_some_and(|acl| acl.has_conditions()));
+
+        for import in models.imports(tag, tag_endpoints, "acl") {
+            match imports.get_mut(&import.from) {
+                Some(existing) => {
+                    for binding in import.type_bindings {
+                        if !existing.type_bindings.contains(&binding) {
+                            existing.type_bindings.push(binding);
+                        }
+                    }
+                    existing.type_only = false;
+                }
+                None => {
+                    imports.insert(import.from.clone(), import);
+                }
+            }
+        }
+
+        for endpoint in tag_endpoints {
+            let Some(action) = endpoint.first_acl().and_then(|acl| acl.action()) else {
+                continue;
+            };
+            let subject = endpoint
+                .first_acl()
+                .and_then(|acl| acl.subject())
+                .unwrap_or_default();
+            let subjects = actions.entry(action).or_default();
+            subjects.insert(format!("\"{subject}\""));
+            let mut conditions: Vec<&AclCondition> = endpoint.acl_conditions().collect();
+            conditions.sort_by_key(|condition| condition.name.as_str());
+            if !conditions.is_empty() {
+                let fields = conditions
+                    .iter()
+                    .map(|condition| {
+                        let name = condition.name.as_str();
+                        let optional = if condition.required.unwrap_or(false) {
+                            ""
+                        } else {
+                            "?"
+                        };
+                        let ty = models.condition_type(condition, tag);
+                        format!("{name}{optional}: {ty},")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                subjects.insert(format!("ForcedSubject<\"{subject}\"> & {{ {fields} }}"));
+            }
+        }
+    }
+
+    let subject_type = if actions.is_empty() { ", Subject" } else { "" };
     let forced = if additional { ", ForcedSubject" } else { "" };
-    let mut lines = vec![
-        format!("import type {{ Ability, AbilityTuple{forced} }} from \"@casl/ability\";"),
-        String::new(),
-        "export type AppAbilities = ".into(),
-    ];
-    for (action, subjects) in actions {
-        lines.push(format!(
-            "| AbilityTuple<\"{action}\", {}>",
-            subjects.into_iter().collect::<Vec<_>>().join(" | ")
-        ));
+    let mut lines = vec![format!(
+        "import type {{ Ability, AbilityTuple{subject_type}{forced} }} from \"@casl/ability\";"
+    )];
+    lines.extend(imports.values().map(AclModelsImport::render));
+    lines.push(String::new());
+    if actions.is_empty() {
+        lines.push("export type AppAbilities = AbilityTuple<string, Subject>;".into());
+    } else {
+        lines.push("export type AppAbilities = ".into());
+        for (action, subjects) in actions {
+            lines.push(format!(
+                "| AbilityTuple<\"{action}\", {}>",
+                subjects.into_iter().collect::<Vec<_>>().join(" | ")
+            ));
+        }
     }
     lines.push(String::new());
     lines.push("export type AppAbility = Ability<AppAbilities>;".into());
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn render_domain_errors(endpoints: &[Endpoint], options: &GenerateOptions) -> Option<String> {
@@ -3348,26 +3503,12 @@ fn render_acl_module(
     let additional = endpoints
         .iter()
         .any(|endpoint| endpoint.first_acl().is_some_and(|acl| acl.has_conditions()));
-    let model_suffix = options
-        .configs
-        .get("models")
-        .map(|config| config.namespace_suffix.as_str())
-        .unwrap_or("Models");
     let acl_suffix = options
         .configs
         .get("acl")
         .map(|config| config.namespace_suffix.as_str())
         .unwrap_or("Acl");
-    let models_namespace = format!("{}{}", capitalize(tag), model_suffix);
-    let has_models = endpoints
-        .iter()
-        .flat_map(|endpoint| endpoint.acl_conditions())
-        .any(|condition| {
-            condition
-                .zod_schema_name
-                .as_deref()
-                .is_some_and(is_named_schema)
-        });
+    let models = AclModels::new(schema_owners, options);
     let mut lines = Vec::new();
     lines.push(if additional {
         "import { ForcedSubject, subject, type AbilityTuple } from \"@casl/ability\";".into()
@@ -3382,56 +3523,19 @@ fn render_acl_module(
             "import {{ useWorkspaceContext }} from \"{CONFIG_IMPORT_PATH}\";"
         ));
     }
-    if has_models {
-        if options.ts_namespaces {
-            lines.push(format!(
-                "import type {{ {models_namespace} }} from \"./{}.{}\";",
-                decapitalize(tag),
-                output_suffix(options, "models", "models")
-            ));
-        } else {
-            let mut imports: IndexMap<String, Vec<String>> = IndexMap::default();
-            for condition in endpoints
-                .iter()
-                .flat_map(|endpoint| endpoint.acl_conditions())
-            {
-                if let Some(schema) = condition.zod_schema_name.as_deref() {
-                    let name = remove_suffix(schema, &options.schema_suffix);
-                    let owner = if options.models_in_modules || options.models_in_common {
-                        tag
-                    } else {
-                        schema_owners
-                            .get(schema)
-                            .and_then(Value::as_str)
-                            .unwrap_or(tag)
-                    };
-                    let names = imports.entry(owner.to_string()).or_default();
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
+    // Only types are used here, so a models namespace is imported as a type as well.
+    lines.extend(
+        models
+            .imports(tag, endpoints, tag)
+            .into_iter()
+            .map(|import| {
+                AclModelsImport {
+                    type_only: true,
+                    ..import
                 }
-            }
-            for (owner, names) in imports {
-                let owner_tag = decapitalize(&owner);
-                let path = if owner == tag {
-                    format!(
-                        "./{owner_tag}.{}",
-                        output_suffix(options, "models", "models")
-                    )
-                } else {
-                    format!(
-                        "{}{owner_tag}/{owner_tag}.{}",
-                        import_root(options),
-                        output_suffix(options, "models", "models")
-                    )
-                };
-                lines.push(format!(
-                    "import type {{ {} }} from \"{path}\";",
-                    names.join(", ")
-                ));
-            }
-        }
-    }
+                .render()
+            }),
+    );
     lines.push(String::new());
     if options.ts_namespaces {
         lines.push(format!(
@@ -3441,16 +3545,7 @@ fn render_acl_module(
         ));
     }
     for endpoint in endpoints {
-        render_ability(
-            &mut lines,
-            endpoint,
-            if options.ts_namespaces {
-                &models_namespace
-            } else {
-                ""
-            },
-            options,
-        );
+        render_ability(&mut lines, endpoint, tag, &models, options);
         lines.push(String::new());
     }
     if options.ts_namespaces {
@@ -3476,7 +3571,8 @@ fn condition_type(
             .schema_type
             .as_ref()
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|ty| !ty.is_empty())
+            .unwrap_or("unknown")
             .to_string()
     }
 }
@@ -3484,7 +3580,8 @@ fn condition_type(
 fn render_ability(
     lines: &mut Vec<String>,
     endpoint: &Endpoint,
-    models_namespace: &str,
+    tag: &str,
+    models: &AclModels,
     options: &GenerateOptions,
 ) {
     let (_, cap) = query_names(endpoint);
@@ -3522,7 +3619,7 @@ fn render_ability(
             let info = condition.info.as_deref().unwrap_or_default();
             lines.push(format!(
                 " * @param {{ {} }} object.{name} {name} from {info}",
-                condition_type(condition, models_namespace, options)
+                models.condition_type(condition, tag)
             ));
         }
         lines.push(format!(" * @returns {{ AbilityTuple }} An ability tuple indicating the user's ability to use {ability_query}"));
@@ -3542,7 +3639,7 @@ fn render_ability(
                 };
                 format!(
                     "{name}{optional}: {}, ",
-                    condition_type(condition, models_namespace, options)
+                    models.condition_type(condition, tag)
                 )
             })
             .collect::<String>();
@@ -3575,7 +3672,7 @@ fn render_ability(
                 };
                 format!(
                     "{name}{optional}: {},",
-                    condition_type(condition, models_namespace, options)
+                    models.condition_type(condition, tag)
                 )
             })
             .collect::<Vec<_>>()
@@ -3590,7 +3687,8 @@ fn render_ability(
         endpoint,
         &ability_name,
         &conditions,
-        models_namespace,
+        tag,
+        models,
         options,
     );
 }
@@ -3626,7 +3724,8 @@ fn render_workspace_acl_hook(
     endpoint: &Endpoint,
     ability_name: &str,
     conditions: &[&AclCondition],
-    models_namespace: &str,
+    tag: &str,
+    models: &AclModels,
     options: &GenerateOptions,
 ) {
     let names = workspace_condition_names(endpoint, options);
@@ -3648,7 +3747,7 @@ fn render_workspace_acl_hook(
             format!(
                 "{}{optional}: {}, ",
                 condition.name,
-                condition_type(condition, models_namespace, options)
+                models.condition_type(condition, tag)
             )
         })
         .collect::<String>();
@@ -3659,7 +3758,7 @@ fn render_workspace_acl_hook(
             format!(
                 "{}?: {}",
                 condition.name,
-                condition_type(condition, models_namespace, options)
+                models.condition_type(condition, tag)
             )
         })
         .collect::<Vec<_>>()
@@ -4785,7 +4884,7 @@ fn render_query_hook_native(
         lines.push(format!(
             "{}checkAcl({acl_namespace}.canUse{cap}({}));",
             if infinite { "      " } else { "    " },
-            acl_args(endpoint, &workspace)
+            acl_args(endpoint, &workspace, options)
         ));
         lines.push(format!(
             "      return {options_name}({call_args}).queryFn({{ {}signal }});",
@@ -4952,7 +5051,7 @@ fn format_nested_access(root: &str, nested_path: &[&str]) -> String {
     expr
 }
 
-fn acl_args(endpoint: &Endpoint, workspace: &WorkspaceParams) -> String {
+fn acl_args(endpoint: &Endpoint, workspace: &WorkspaceParams, options: &GenerateOptions) -> String {
     let mut sorted: Vec<&AclCondition> = endpoint.acl_conditions().collect();
     if sorted.is_empty() {
         return String::new();
@@ -4978,7 +5077,14 @@ fn acl_args(endpoint: &Endpoint, workspace: &WorkspaceParams) -> String {
             .map(String::as_str)
             .collect();
         let root = workspace.replacement(&root_param).unwrap_or(&root_param);
-        let expr = format_nested_access(root, &nested);
+        let base_expr = format_nested_access(root, &nested);
+        let needs_undefined_coalesce = !condition.required.unwrap_or(false)
+            && (!nested.is_empty() || options.replace_optional_with_nullish);
+        let expr = if needs_undefined_coalesce {
+            format!("{base_expr} ?? undefined")
+        } else {
+            base_expr
+        };
         if expr == key {
             entries.push(key);
         } else {
@@ -5340,7 +5446,7 @@ fn render_mutation_native(
     if has_acl {
         lines.push(format!(
             "      checkAcl({acl_namespace}.canUse{cap}({}));",
-            acl_args(endpoint, &workspace)
+            acl_args(endpoint, &workspace, options)
         ));
     }
     if media_upload {

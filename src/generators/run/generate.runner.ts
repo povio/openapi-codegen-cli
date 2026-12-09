@@ -3,7 +3,7 @@ import path from "path";
 import { OpenAPIV3 } from "openapi-types";
 
 import { type ConfigParams, resolveConfig } from "@/generators/core/resolveConfig";
-import { GenerateFileFormatter } from "@/generators/types/generate";
+import { GenerateAfterWriteHook, GenerateFileFormatter } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";
 import { removeStaleGeneratedFiles, writeGenerateFileData } from "@/generators/utils/file.utils";
 import { Profiler } from "@/helpers/profile.helper";
@@ -19,21 +19,29 @@ type GenerateStats = {
 export async function runGenerate({
   fileConfig,
   params,
+  openApiDoc: providedOpenApiDoc,
   formatGeneratedFile,
+  onAfterWrite,
   profiler = new Profiler(process.env.OPENAPI_CODEGEN_PROFILE === "1"),
 }: {
   fileConfig?: Partial<GenerateOptions> | null;
   params?: ConfigParams;
+  openApiDoc?: OpenAPIV3.Document;
   formatGeneratedFile?: GenerateFileFormatter;
+  onAfterWrite?: GenerateAfterWriteHook;
   profiler?: Profiler;
 }) {
   const config = profiler.runSync("config.resolve", () => resolveConfig({ fileConfig, params: params ?? {} }));
-  const source = await profiler.runAsync("openapi.read", () => readOpenApiSource(config.input));
+  // A document handed in by the caller (the Robodev adapter) is used instead of reading `input`.
+  const source = providedOpenApiDoc
+    ? profiler.runSync("openapi.serialize", () => JSON.stringify(providedOpenApiDoc))
+    : await profiler.runAsync("openapi.read", () => readOpenApiSource(config.input));
   // A plugin's own formatter wins; otherwise format like the project's oxfmt / `bun fmt`.
   const projectFormatter =
     !formatGeneratedFile && config.format
-      ? profiler.runSync("format.find", () => findProjectFormatter(config.output))
+      ? profiler.runSync("format.find", () => findProjectFormatter(config.output, config.formatter))
       : undefined;
+  const hasPerFileFormatter = Boolean(formatGeneratedFile || projectFormatter?.load);
   const formatterId = formatGeneratedFile ? "custom" : (projectFormatter?.fingerprint ?? "");
   const cache = config.incremental ? new IncrementalCache(config.output, formatterId) : undefined;
   // Checked before parsing or loading the native addon, so a warm run only reads and hashes.
@@ -45,7 +53,7 @@ export async function runGenerate({
     return { skipped: true, config, stats: unchangedStats };
   }
 
-  const isJson = isJsonInput(config.input);
+  const isJson = Boolean(providedOpenApiDoc) || isJsonInput(config.input);
   // The native core parses YAML on all cores. Anchors and aliases keep it on one, and there
   // Bun's YAML parser is quicker: hand the native core JSON instead. A document that looks like
   // JSON (an extensionless URL such as `/docs-json`) goes to the native core as it is.
@@ -63,7 +71,7 @@ export async function runGenerate({
     generateNativeOutputFiles(nativeInput.source, nativeInput.yaml, config, {
       previous: cache?.previousHashes() ?? null,
       salt: formatterId,
-      write: !formatGeneratedFile && !projectFormatter,
+      write: !hasPerFileFormatter,
       skipExistingCheck: !outputExists,
       useCache: !cache,
     }),
@@ -78,16 +86,27 @@ export async function runGenerate({
       removeStaleGeneratedFiles({ output: config.output, filesData: generated, options: config });
     });
   }
+  let writtenPaths = native.writtenPaths;
   if (native.changed.length > 0) {
     const formatter =
       formatGeneratedFile ??
-      (projectFormatter ? await profiler.runAsync("format.load", () => projectFormatter.load()) : undefined);
-    await profiler.runAsync("files.write", async () => {
-      await writeGenerateFileData(native.changed, {
+      (projectFormatter?.load ? await profiler.runAsync("format.load", () => projectFormatter.load!()) : undefined);
+    writtenPaths = await profiler.runAsync("files.write", async () =>
+      writeGenerateFileData(native.changed, {
         formatGeneratedFile: formatter,
         skipExistingCheck: !outputExists,
+      }),
+    );
+  }
+  if (writtenPaths.length > 0) {
+    if (projectFormatter?.formatBatch) {
+      await profiler.runAsync("format.batch", () => projectFormatter.formatBatch!(writtenPaths));
+    }
+    if (onAfterWrite) {
+      await profiler.runAsync("files.afterWrite", async () => {
+        await onAfterWrite(writtenPaths);
       });
-    });
+    }
   }
   const stats = getGenerateStats(generated, config);
   cache?.saveHashes(

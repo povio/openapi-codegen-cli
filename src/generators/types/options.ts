@@ -85,6 +85,13 @@ interface BaseGenerateOptions {
    * output, also used by `bun fmt`) when `oxfmt` is installed. Defaults to true.
    */
   format?: boolean;
+  /**
+   * Formatter backend used when `format` is true.
+   * - `"auto"` (default): uses `oxfmt` when `.oxfmtrc.json` and the `oxfmt` package are present.
+   * - `"oxfmt"`: uses the `oxfmt` package with `.oxfmtrc.json`.
+   * - `"bun"`: runs a single `bun fmt --no-script ...writtenPaths` subprocess after writing changed files.
+   */
+  formatter?: "auto" | "oxfmt" | "bun";
   splitByTags: boolean;
   defaultTag: string;
   includeTags: string[];

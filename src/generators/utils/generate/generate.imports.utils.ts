@@ -15,11 +15,13 @@ import { getZodSchemaInferedTypeName } from "./generate.zod.utils";
 export function getModelsImports({
   resolver,
   tag,
+  importFromTag = tag,
   zodSchemas = [],
   zodSchemasAsTypes = [],
 }: {
   resolver: SchemaResolver;
   tag: string;
+  importFromTag?: string;
   zodSchemas?: string[];
   zodSchemasAsTypes?: string[];
 }) {
@@ -29,6 +31,7 @@ export function getModelsImports({
   const zodSchemaImports = getImports({
     type,
     tag,
+    importFromTag,
     entities: zodSchemas,
     getTag,
     getEntityName: (zodSchema) => zodSchema.split(".")[0],
@@ -38,6 +41,7 @@ export function getModelsImports({
   const zodSchemaTypeImports = getImports({
     type,
     tag,
+    importFromTag,
     entities: zodSchemasAsTypes,
     getTag,
     getEntityName: (zodSchema) => getZodSchemaInferedTypeName(zodSchema, resolver.options),
@@ -131,6 +135,7 @@ export function getImportPath(options: Pick<GenerateOptions, "output" | "importP
 function getImports<T>({
   type = GenerateType.Models,
   tag: currentTag,
+  importFromTag = currentTag,
   entities,
   getTag,
   getEntityName,
@@ -138,6 +143,7 @@ function getImports<T>({
 }: {
   type: GenerateType;
   tag: string;
+  importFromTag?: string;
   entities: T[];
   getTag: (entity: T) => string;
   getEntityName: (entity: T) => string;
@@ -150,7 +156,7 @@ function getImports<T>({
         ? currentTag
         : getTag(entity);
     if (!imports.has(tag)) {
-      const sameTagDir = currentTag === tag;
+      const sameTagDir = importFromTag === tag;
       imports.set(tag, {
         bindings: [options.tsNamespaces ? getNamespaceName({ type, tag, options }) : getEntityName(entity)],
         from: `${sameTagDir ? "./" : getImportPath(options)}${getTagImportPath({ type, tag, includeTagDir: !sameTagDir, options })}`,

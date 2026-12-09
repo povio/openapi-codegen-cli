@@ -1100,6 +1100,10 @@ impl<'a> Context<'a> {
             index += 1;
         }
         let schema = schema?;
+        let leaf_schema = unwrap_condition_schema(schema);
+        if is_nullable_condition_schema(schema) || is_nullable_condition_schema(leaf_schema) {
+            required = Some(false);
+        }
         let mut condition = AclCondition {
             name: name.into(),
             zod_schema_name: None,
@@ -1109,13 +1113,30 @@ impl<'a> Context<'a> {
             param_name: None,
             nested_path: None,
         };
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if let Some(reference) = leaf_schema.get("$ref").and_then(Value::as_str) {
             condition.zod_schema_name = Some(schema_name(
                 reference.rsplit('/').next().unwrap_or_default(),
                 &self.options.schema_suffix,
             ));
-        } else if let Some(schema_type) = schema.get("type") {
-            condition.schema_type = Some(schema_type.clone());
+        } else {
+            // A type array keeps its first non-null member; anything else is `unknown`.
+            let resolved_type = leaf_schema
+                .get("type")
+                .and_then(|schema_type| {
+                    schema_type
+                        .as_str()
+                        .filter(|ty| !ty.is_empty())
+                        .or_else(|| {
+                            schema_type.as_array().and_then(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .find(|ty| *ty != "null")
+                            })
+                        })
+                })
+                .unwrap_or("unknown");
+            condition.schema_type = Some(Value::String(resolved_type.into()));
         }
         if let Some(param_name) = param_name {
             if !nested_path.is_empty() || param_name != crate::render::variable_name(name) {
@@ -1904,6 +1925,71 @@ fn capitalize(value: &str) -> String {
         .map(|first| first.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
 }
+fn is_nullable_condition_schema(schema: &Value) -> bool {
+    if schema.get("$ref").is_some() {
+        return false;
+    }
+    if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if schema
+        .get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("null")))
+    {
+        return true;
+    }
+    if schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+        .is_some_and(|union| {
+            union.iter().any(|branch| {
+                branch.get("$ref").is_none()
+                    && branch.get("type").and_then(Value::as_str) == Some("null")
+            })
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn unwrap_condition_schema(mut schema: &Value) -> &Value {
+    let mut seen = HashSet::default();
+    while schema.get("$ref").is_none() && schema.get("type").is_none() {
+        let ptr = schema as *const Value as usize;
+        if !seen.insert(ptr) {
+            break;
+        }
+        if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+            if all_of.len() == 1 {
+                schema = &all_of[0];
+                continue;
+            }
+        }
+        if let Some(union) = schema
+            .get("anyOf")
+            .or_else(|| schema.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let non_null: Vec<&Value> = union
+                .iter()
+                .filter(|branch| {
+                    branch.get("$ref").is_some()
+                        || branch.get("type").and_then(Value::as_str) != Some("null")
+                })
+                .collect();
+            if non_null.len() == 1 {
+                schema = non_null[0];
+                continue;
+            }
+        }
+        break;
+    }
+    schema
+}
+
 fn is_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
