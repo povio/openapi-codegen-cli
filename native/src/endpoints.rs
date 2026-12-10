@@ -72,66 +72,6 @@ impl ValidationError {
     }
 }
 
-/// `HTTP_STATUS_CODES`: the reason phrase validation messages describe a status code with.
-fn status_code_reason(status_code: &str) -> &'static str {
-    match status_code {
-        "100" => "Continue",
-        "101" => "Switching Protocols",
-        "102" => "Processing",
-        "103" => "Early Hints",
-        "200" => "OK",
-        "201" => "Created",
-        "202" => "Accepted",
-        "203" => "Non-Authoritative Information",
-        "204" => "No Content",
-        "205" => "Reset Content",
-        "206" => "Partial Content",
-        "300" => "Ambiguous",
-        "301" => "Moved Permanently",
-        "302" => "Found",
-        "303" => "See Other",
-        "304" => "Not Modified",
-        "307" => "Temporary Redirect",
-        "308" => "Permanent Redirect",
-        "400" => "Bad Request",
-        "401" => "Unauthorized",
-        "402" => "Payment Required",
-        "403" => "Forbidden",
-        "404" => "Not Found",
-        "405" => "Method Not Allowed",
-        "406" => "Not Acceptable",
-        "407" => "Proxy Authentication Required",
-        "408" => "Request Timeout",
-        "409" => "Conflict",
-        "410" => "Gone",
-        "411" => "Length Required",
-        "412" => "Precondition Failed",
-        "413" => "Payload Too Large",
-        "414" => "URI Too Long",
-        "415" => "Unsupported Media Type",
-        "416" => "Requested Range Not Satisfiable",
-        "417" => "Expectation Failed",
-        "418" => "I Am a Teapot",
-        "421" => "Misdirected Request",
-        "422" => "Unprocessable Entity",
-        "424" => "Failed Dependency",
-        "428" => "Precondition Required",
-        "429" => "Too Many Requests",
-        "500" => "Internal Server Error",
-        "501" => "Not Implemented",
-        "502" => "Bad Gateway",
-        "503" => "Service Unavailable",
-        "504" => "Gateway Timeout",
-        "505" => "HTTP Version Not Supported",
-        // JavaScript interpolates the missing table entry.
-        _ => "undefined",
-    }
-}
-
-fn describe_status_code(status_code: &str) -> String {
-    format!("{status_code} ({})", status_code_reason(status_code))
-}
-
 /// `getOperationDescriptor`: the operation's id, or its method and path.
 fn operation_descriptor(operation: &Map<String, Value>, endpoint: &Endpoint<'_>) -> String {
     match operation.get("operationId").and_then(Value::as_str) {
@@ -803,8 +743,8 @@ impl<'a> Context<'a> {
                     let message = format!(
                         "Operation {} expected HTTP status code {} but received {}",
                         operation_descriptor(operation, &endpoint),
-                        describe_status_code("204"),
-                        describe_status_code("200"),
+                        "204",
+                        "200",
                     );
                     endpoint
                         .validation_errors
@@ -901,7 +841,7 @@ impl<'a> Context<'a> {
                 operation_descriptor(operation, &endpoint),
                 success_status_codes
                     .iter()
-                    .map(|status_code| describe_status_code(status_code))
+                    .map(|status_code| status_code.to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -940,7 +880,7 @@ impl<'a> Context<'a> {
             {
                 let message = format!(
                     "Missing HTTP status code {} in operation {}",
-                    describe_status_code(status_code),
+                    status_code,
                     operation_descriptor(operation, &endpoint)
                 );
                 endpoint
@@ -2135,12 +2075,6 @@ mod tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn status_codes_are_described_with_their_reason() {
-        assert_eq!(describe_status_code("204"), "204 (No Content)");
-        assert_eq!(describe_status_code("299"), "299 (undefined)");
     }
 
     #[test]

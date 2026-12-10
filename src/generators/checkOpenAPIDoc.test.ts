@@ -71,7 +71,7 @@ describe("checkOpenAPIDoc", () => {
     ).toEqual([
       {
         type: "invalid-status-code",
-        message: "Operation deleteItems expected HTTP status code 204 (No Content) but received 200 (OK)",
+        message: "Operation deleteItems expected HTTP status code 204 but received 200",
       },
     ]);
   });
@@ -94,8 +94,8 @@ describe("checkOpenAPIDoc", () => {
         },
       }),
     ).toEqual([
-      { type: "missing-status-code", message: "Missing HTTP status code 401 (Unauthorized) in operation post /items" },
-      { type: "missing-status-code", message: "Missing HTTP status code 403 (Forbidden) in operation post /items" },
+      { type: "missing-status-code", message: "Missing HTTP status code 401 in operation post /items" },
+      { type: "missing-status-code", message: "Missing HTTP status code 403 in operation post /items" },
     ]);
   });
 
@@ -109,7 +109,7 @@ describe("checkOpenAPIDoc", () => {
     ).toEqual([
       {
         type: "multiple-success-status-codes",
-        message: "Operation putItems has multiple success HTTP status codes: 200 (OK), 201 (Created)",
+        message: "Operation putItems has multiple success HTTP status codes: 200, 201",
       },
     ]);
   });
