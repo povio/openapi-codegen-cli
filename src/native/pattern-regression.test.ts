@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
-import { renderParityCase } from "../../scripts/renderer-parity-cases";
+import { describe, expect, test } from "vitest";
+
+import { renderScenario } from "./test-scenarios";
 
 const cases = [
   {
@@ -18,37 +19,28 @@ const cases = [
   { name: "control characters", pattern: "^a\t/\n\r$", valid: "a\t/\n\r", invalid: "a/" },
 ];
 
-afterEach(() => vi.unstubAllEnvs());
-
-for (const renderer of ["js", "native"] as const) {
-  describe(`${renderer} pattern literals`, () => {
-    test.each(cases)("$name", ({ pattern, valid, invalid }) => {
-      vi.stubEnv("OPENAPI_CODEGEN_NATIVE", renderer === "native" ? "1" : "0");
-      const source = JSON.stringify({
-        openapi: "3.0.3",
-        info: { title: "Patterns", version: "1.0.0" },
-        paths: {},
-        components: {
-          schemas: {
-            Pattern: { type: "object", properties: { value: { type: "string", pattern } }, required: ["value"] },
-          },
+describe("pattern literals", () => {
+  test.each(cases)("$name", ({ pattern, valid, invalid }) => {
+    const source = JSON.stringify({
+      openapi: "3.0.3",
+      info: { title: "Patterns", version: "1.0.0" },
+      paths: {},
+      components: {
+        schemas: {
+          Pattern: { type: "object", properties: { value: { type: "string", pattern } }, required: ["value"] },
         },
-      });
-      const result = renderParityCase(
-        source,
-        {
-          name: "patterns",
-          options: { modelsOnly: true, splitByTags: true, tsNamespaces: false, excludeRedundantZodSchemas: false },
-        },
-        renderer,
-      );
-      expect(result.route).toBe(renderer === "native" ? "full-native" : "js");
-      const models = result.files.find((file) => file.fileName.endsWith(".models.ts"))!.content;
-      const literal = models.match(/\.regex\((\/.*\/)\)/)![1];
-      // Parse the actual generated literal, then verify its intended matching behavior.
-      const regex = new Function(`return ${literal};`)() as RegExp;
-      expect(regex.test(valid)).toBe(true);
-      expect(regex.test(invalid)).toBe(false);
+      },
     });
+    const result = renderScenario(source, {
+      name: "patterns",
+      options: { modelsOnly: true, splitByTags: true, tsNamespaces: false, excludeRedundantZodSchemas: false },
+    });
+    expect(result.route).toBe("native");
+    const models = result.files.find((file) => file.fileName.endsWith(".models.ts"))!.content;
+    const literal = models.match(/\.regex\((\/.*\/)\)/)![1];
+    // Parse the actual generated literal, then verify its intended matching behavior.
+    const regex = new Function(`return ${literal};`)() as RegExp;
+    expect(regex.test(valid)).toBe(true);
+    expect(regex.test(invalid)).toBe(false);
   });
-}
+});

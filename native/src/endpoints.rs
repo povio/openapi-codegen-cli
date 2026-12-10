@@ -1,15 +1,305 @@
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 use rayon::prelude::*;
 
-use crate::json::{Map, Number, Value};
+use crate::json::{Map, Value};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::GenerateOptions,
     resolver::{IndexedOperation, Resolver, format_tag},
     zod::{RuntimeTags, ZodCompiler, schema_name},
 };
+
+/// An extracted operation. Serializes to the endpoint objects the TypeScript renderer reads; field
+/// order matches the order the keys were first written in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Endpoint<'a> {
+    pub method: Cow<'static, str>,
+    pub path: String,
+    pub operation_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Only present when the operation declares `tags`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default = "default_request_format")]
+    pub request_format: Cow<'static, str>,
+    #[serde(default)]
+    pub parameters: Vec<EndpointParameter<'a>>,
+    #[serde(default = "default_response")]
+    pub response: String,
+    #[serde(default)]
+    pub errors: Vec<EndpointError>,
+    #[serde(default)]
+    pub response_status_codes: Vec<String>,
+    #[serde(default)]
+    pub media_upload: bool,
+    #[serde(default)]
+    pub media_download: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_object: Option<Cow<'a, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_description: Option<String>,
+    /// Only present for a non-empty `x-acl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Vec<EndpointAcl>>,
+    /// Render-only: a cursor paginated GET endpoint (`isCursorPaginatedGetEndpoint`).
+    #[serde(skip)]
+    pub cursor_paginated: bool,
+    /// The document problems found extracting this operation, reported by `check`.
+    #[serde(skip)]
+    pub validation_errors: Vec<ValidationError>,
+}
+
+/// A document problem `openapi-codegen check` reports, as `{ type, message }`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ValidationError {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl ValidationError {
+    fn new(kind: &'static str, message: String) -> Self {
+        Self { kind, message }
+    }
+}
+
+/// `getOperationDescriptor`: the operation's id, or its method and path.
+fn operation_descriptor(operation: &Map<String, Value>, endpoint: &Endpoint<'_>) -> String {
+    match operation.get("operationId").and_then(Value::as_str) {
+        Some(operation_id) => operation_id.to_string(),
+        None => format!("{} {}", endpoint.method, endpoint.path),
+    }
+}
+
+/// `invalidVariableNameCharactersToCamel`, which a valid operation id is unchanged by.
+fn invalid_variable_name_characters_to_camel(value: &str) -> String {
+    let trimmed = value.trim_start_matches(|character: char| {
+        !(character.is_ascii_alphabetic() || character == '_' || character == '$')
+    });
+    let mut output = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+            output.push(character);
+            continue;
+        }
+        // A run of invalid characters is dropped, capitalizing the word character after it.
+        while chars
+            .peek()
+            .is_some_and(|next| !(next.is_ascii_alphanumeric() || *next == '_' || *next == '$'))
+        {
+            chars.next();
+        }
+        if let Some(next) = chars.next_if(|next| next.is_ascii_alphanumeric() || *next == '_') {
+            output.extend(next.to_uppercase());
+        }
+    }
+    output
+}
+
+fn default_request_format() -> Cow<'static, str> {
+    Cow::Borrowed("application/json")
+}
+
+fn default_response() -> String {
+    "z.void()".into()
+}
+
+impl Endpoint<'_> {
+    /// The first tag, which owns the endpoint's generated modules.
+    pub fn tag(&self) -> Option<&str> {
+        self.tags.as_deref()?.first().map(String::as_str)
+    }
+
+    pub fn tag_or<'s>(&'s self, default: &'s str) -> &'s str {
+        self.tag().unwrap_or(default)
+    }
+
+    pub fn first_acl(&self) -> Option<&EndpointAcl> {
+        self.acl.as_deref()?.first()
+    }
+
+    pub fn has_acl(&self) -> bool {
+        self.acl.as_ref().is_some_and(|acl| !acl.is_empty())
+    }
+
+    /// The typed conditions of the first ACL rule.
+    pub fn acl_conditions(&self) -> impl Iterator<Item = &AclCondition> {
+        self.first_acl()
+            .into_iter()
+            .flat_map(|acl| acl.conditions_types.iter())
+    }
+
+    pub fn is_get(&self) -> bool {
+        self.method == "get"
+    }
+
+    /// The zod schemas the endpoint uses directly: its response, its errors', then its parameters'.
+    pub fn schema_names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.response.as_str())
+            .chain(self.errors.iter().map(|error| error.zod_schema.as_str()))
+            .chain(
+                self.parameters
+                    .iter()
+                    .flat_map(EndpointParameter::schema_names),
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParameterKind {
+    Body,
+    Query,
+    Header,
+    Path,
+}
+
+impl ParameterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParameterKind::Body => "Body",
+            ParameterKind::Query => "Query",
+            ParameterKind::Header => "Header",
+            ParameterKind::Path => "Path",
+        }
+    }
+
+    fn lowercase(self) -> &'static str {
+        match self {
+            ParameterKind::Body => "body",
+            ParameterKind::Query => "query",
+            ParameterKind::Header => "header",
+            ParameterKind::Path => "path",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointParameter<'a> {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ParameterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub zod_schema: String,
+    /// The resolved OpenAPI request body, for the body parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_object: Option<Cow<'a, Value>>,
+    /// The resolved OpenAPI parameter, for query, header and path parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_object: Option<Cow<'a, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_sorting_enum_schema_name: Option<String>,
+    /// Render-only: the OpenAPI `type` of the parameter's `$ref` schema target.
+    #[serde(skip)]
+    pub resolved_schema_type: Option<Value>,
+}
+
+impl EndpointParameter<'_> {
+    /// The parameter's zod schema, then its sorting enum schema.
+    pub fn schema_names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.zod_schema.as_str())
+            .chain(self.parameter_sorting_enum_schema_name.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointError {
+    pub zod_schema: String,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Set when the error schema declares exactly one domain error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_error: Option<DomainError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_errors: Option<Vec<DomainError>>,
+}
+
+impl EndpointError {
+    pub fn domain_errors(&self) -> &[DomainError] {
+        match (&self.domain_errors, &self.domain_error) {
+            (Some(list), _) => list,
+            (None, Some(single)) => std::slice::from_ref(single),
+            (None, None) => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomainError {
+    pub domain: String,
+    /// A string or number code.
+    pub code: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// An `x-acl` rule as written in the document, plus the typed conditions derived from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointAcl {
+    #[serde(flatten)]
+    pub rule: Map<String, Value>,
+    #[serde(default)]
+    pub conditions_types: Vec<AclCondition>,
+}
+
+impl EndpointAcl {
+    fn str_field(&self, key: &str) -> Option<&str> {
+        self.rule.get(key).and_then(Value::as_str)
+    }
+
+    pub fn action(&self) -> Option<&str> {
+        self.str_field("action")
+    }
+
+    pub fn subject(&self) -> Option<&str> {
+        self.str_field("subject")
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        self.str_field("description")
+    }
+
+    /// Whether the rule declares a non-empty `conditions` object.
+    pub fn has_conditions(&self) -> bool {
+        self.rule
+            .get("conditions")
+            .and_then(Value::as_object)
+            .is_some_and(|conditions| !conditions.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AclCondition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zod_schema_name: Option<String>,
+    /// The condition schema's OpenAPI `type`, as written.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub schema_type: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_path: Option<Vec<String>>,
+}
 
 pub struct EndpointExtractor<'a> {
     context: Context<'a>,
@@ -37,26 +327,26 @@ struct State {
 
 /// The state changes extracting an operation makes. [`Apply`] makes them as they happen; a
 /// [`Recorder`] keeps them so operations can be extracted in parallel and replayed in order.
-trait Effects {
+trait Effects<'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String>;
     fn register_reference_usage(&self, reference: &str, tag: &str);
     fn set_generated_schema(&self, name: String, code: String, tag: &str);
-    fn set_generated_object(&self, name: &str, schema: &Value);
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>);
     fn set_generated_dependencies(&self, name: &str, dependencies: Vec<String>);
 }
 
-enum Effect {
+enum Effect<'a> {
     Reference(String, String),
     Usage(String, String),
     Schema(String, String, String),
-    Object(String, Value),
+    Object(String, Cow<'a, Value>),
     Dependencies(String, Vec<String>),
 }
 
 #[derive(Default)]
-struct Recorder(RefCell<Vec<Effect>>);
+struct Recorder<'a>(RefCell<Vec<Effect<'a>>>);
 
-impl Effects for Recorder {
+impl<'a> Effects<'a> for Recorder<'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
         let effect = Effect::Reference(reference.to_string(), tag.to_string());
         self.0.borrow_mut().push(effect);
@@ -74,8 +364,8 @@ impl Effects for Recorder {
             .push(Effect::Schema(name, code, tag.to_string()));
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
-        let effect = Effect::Object(name.to_string(), schema.clone());
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
+        let effect = Effect::Object(name.to_string(), schema);
         self.0.borrow_mut().push(effect);
     }
 
@@ -92,7 +382,7 @@ struct Apply<'x, 'a> {
     state: &'x State,
 }
 
-impl Effects for Apply<'_, '_> {
+impl<'a> Effects<'a> for Apply<'_, 'a> {
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
         Apply::register_reference(self, reference, tag)
     }
@@ -105,7 +395,7 @@ impl Effects for Apply<'_, '_> {
         Apply::set_generated_schema(self, name, code, tag)
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
         Apply::set_generated_object(self, name, schema)
     }
 
@@ -161,13 +451,45 @@ impl<'a> EndpointExtractor<'a> {
         }
     }
 
-    pub fn extract(&self) -> Result<Vec<Value>, String> {
-        self.extract_with(!self.context.ownership_shapes_code())
+    pub fn extract(&self) -> Result<Vec<Endpoint<'a>>, String> {
+        if !self.context.ownership_shapes_code() {
+            return self.extract_with(true);
+        }
+        // Even when ownership shapes compiled code (the default layout), `resolver.schema_tags`
+        // already contains every ref from operation parameters/requestBody/responses. Run in
+        // parallel and verify during ordered replay that no untracked tag was added to
+        // `runtime_tags`; if one was, reset state and fall back to sequential extraction.
+        let endpoints = self.extract_with(true)?;
+        let ownership_unchanged = {
+            let runtime_tags = self.state.runtime_tags.read().unwrap();
+            runtime_tags.iter().all(|(reference, tags)| {
+                self.context
+                    .resolver
+                    .schema_tags
+                    .get(reference)
+                    .is_some_and(|known| tags.iter().all(|tag| known.contains(tag)))
+            })
+        };
+        if ownership_unchanged {
+            return Ok(endpoints);
+        }
+        self.reset_state();
+        self.extract_with(false)
+    }
+
+    fn reset_state(&self) {
+        self.state.generated_schemas.borrow_mut().clear();
+        self.state.generated_tags.borrow_mut().clear();
+        self.state.generated_objects.borrow_mut().clear();
+        self.state.generated_dependencies.borrow_mut().clear();
+        self.state.runtime_tags.write().unwrap().clear();
+        self.state.first_tags.borrow_mut().clear();
+        self.state.registering.borrow_mut().clear();
     }
 
     /// Extracts every operation, in parallel when `parallel` (only valid when ownership does not
     /// shape compiled code) and otherwise one after another.
-    fn extract_with(&self, parallel: bool) -> Result<Vec<Value>, String> {
+    fn extract_with(&self, parallel: bool) -> Result<Vec<Endpoint<'a>>, String> {
         let mut name_counts = HashMap::default();
         for operation in &self.context.resolver.operations {
             *name_counts.entry(operation.name.as_str()).or_insert(0usize) += 1;
@@ -191,7 +513,7 @@ impl<'a> EndpointExtractor<'a> {
         // `ownership_shapes_code`), so operations are independent until their state changes, which
         // are replayed in operation order: the result matches extracting one after another.
         let context = &self.context;
-        let extracted: Vec<Result<(Value, Vec<Effect>), String>> =
+        let extracted: Vec<Result<(Endpoint<'a>, Vec<Effect<'a>>), String>> =
             crate::render_pool::install(|| {
                 operations
                     .par_iter()
@@ -250,7 +572,7 @@ impl<'a> Context<'a> {
         names
     }
 
-    fn register_inline_references<E: Effects>(
+    fn register_inline_references<E: Effects<'a>>(
         &self,
         schema: &Value,
         tag: &str,
@@ -305,78 +627,86 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn extract_operation<E: Effects>(
+    fn extract_operation<E: Effects<'a>>(
         &self,
         indexed: &IndexedOperation<'a>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Value, String> {
+    ) -> Result<Endpoint<'a>, String> {
         let operation = indexed.operation;
-        let mut endpoint = Map::new();
-        endpoint.insert("method".into(), Value::String(indexed.method.into()));
-        endpoint.insert("path".into(), Value::String(replace_path(indexed.path)));
-        endpoint.insert("operationName".into(), Value::String(indexed.name.clone()));
-        copy_optional_string(operation, &mut endpoint, "description");
-        copy_optional_string(operation, &mut endpoint, "summary");
-        if let Some(tags) = operation.get("tags").and_then(Value::as_array) {
-            endpoint.insert(
-                "tags".into(),
-                Value::Array(
-                    tags.iter()
-                        .filter_map(Value::as_str)
-                        .map(|tag| Value::String(format_tag(tag)))
-                        .collect(),
-                ),
-            );
-        }
-        endpoint.insert(
-            "requestFormat".into(),
-            Value::String("application/json".into()),
-        );
-        let mut parameters = Vec::new();
+        let optional_string = |key: &str| {
+            operation
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let media_flag = |key: &str| operation.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let mut endpoint = Endpoint {
+            method: Cow::Borrowed(indexed.method),
+            path: replace_path(indexed.path),
+            operation_name: indexed.name.clone(),
+            description: optional_string("description"),
+            summary: optional_string("summary"),
+            tags: operation.get("tags").and_then(Value::as_array).map(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .map(format_tag)
+                    .collect()
+            }),
+            request_format: default_request_format(),
+            parameters: Vec::new(),
+            response: String::new(),
+            errors: Vec::new(),
+            response_status_codes: Vec::new(),
+            media_upload: media_flag("x-media-upload"),
+            media_download: media_flag("x-media-download"),
+            response_format: None,
+            response_object: None,
+            response_description: None,
+            acl: None,
+            cursor_paginated: false,
+            validation_errors: Vec::new(),
+        };
 
         if let Some(request_body) = operation.get("requestBody") {
             if let Some((parameter, format)) =
                 self.body_parameter(request_body, indexed, unique_name, effects)?
             {
-                parameters.push(parameter);
-                endpoint.insert("requestFormat".into(), Value::String(format));
+                endpoint.parameters.push(parameter);
+                endpoint.request_format = if format == "application/json" {
+                    Cow::Borrowed("application/json")
+                } else {
+                    Cow::Owned(format)
+                };
             }
         }
         for parameter in self.merged_parameters(indexed) {
             if let Some(parameter) = self.parameter(parameter, indexed, unique_name, effects)? {
-                parameters.push(parameter);
+                endpoint.parameters.push(parameter);
             }
         }
-        add_missing_path_parameters(
-            endpoint
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            &mut parameters,
-        );
-        endpoint.insert("parameters".into(), Value::Array(parameters));
-        endpoint.insert("response".into(), Value::String(String::new()));
-        endpoint.insert("errors".into(), Value::Array(Vec::new()));
-        endpoint.insert("responseStatusCodes".into(), Value::Array(Vec::new()));
-        endpoint.insert(
-            "mediaUpload".into(),
-            Value::Bool(
-                operation
-                    .get("x-media-upload")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-        );
-        endpoint.insert(
-            "mediaDownload".into(),
-            Value::Bool(
-                operation
-                    .get("x-media-download")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-        );
+        let missing_path_parameters =
+            add_missing_path_parameters(&endpoint.path, &mut endpoint.parameters);
+        if let Some(operation_id) = operation.get("operationId").and_then(Value::as_str) {
+            if !operation_id.is_empty()
+                && operation_id != invalid_variable_name_characters_to_camel(operation_id)
+            {
+                endpoint.validation_errors.push(ValidationError::new(
+                    "invalid-operation-id",
+                    format!("Operation {operation_id}"),
+                ));
+            }
+        }
+        if !missing_path_parameters.is_empty() {
+            endpoint.validation_errors.push(ValidationError::new(
+                "missing-path-parameter",
+                format!(
+                    "Path {} is missing [{}]",
+                    indexed.path,
+                    missing_path_parameters.join(", ")
+                ),
+            ));
+        }
 
         if let Some(responses) = operation.get("responses").and_then(Value::as_object) {
             for (status_code, raw_response) in responses {
@@ -384,11 +714,13 @@ impl<'a> Context<'a> {
                 let Some(response_obj) = response.as_object() else {
                     continue;
                 };
-                endpoint
-                    .get_mut("responseStatusCodes")
-                    .and_then(Value::as_array_mut)
-                    .unwrap()
-                    .push(Value::String(status_code.clone()));
+                endpoint.response_status_codes.push(status_code.clone());
+                let description = || {
+                    response_obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                };
                 let content = response_obj.get("content").and_then(Value::as_object);
                 let matching = content.and_then(|content| {
                     content
@@ -400,13 +732,23 @@ impl<'a> Context<'a> {
                                 .find(|(name, _)| name.starts_with("application/"))
                         })
                 });
+                let status = status_code.parse::<u16>().ok();
                 if let Some((media_type, _)) = matching {
-                    let status = status_code.parse::<u16>().ok();
                     if status.is_some_and(is_success)
-                        || (status_code == "default" && !endpoint.contains_key("responseFormat"))
+                        || (status_code == "default" && endpoint.response_format.is_none())
                     {
-                        endpoint.insert("responseFormat".into(), Value::String(media_type.clone()));
+                        endpoint.response_format = Some(media_type.clone());
                     }
+                } else if status_code == "200" {
+                    let message = format!(
+                        "Operation {} expected HTTP status code {} but received {}",
+                        operation_descriptor(operation, &endpoint),
+                        "204",
+                        "200",
+                    );
+                    endpoint
+                        .validation_errors
+                        .push(ValidationError::new("invalid-status-code", message));
                 }
                 let schema = matching.and_then(|(_, media)| media.get("schema"));
                 if let Some(schema) = schema {
@@ -439,117 +781,158 @@ impl<'a> Context<'a> {
                         && complexity(schema_object) >= COMPLEXITY_THRESHOLD
                     {
                         effects.set_generated_schema(resolved.clone(), code, &indexed.tag);
-                        effects.set_generated_object(&resolved, schema_object);
+                        effects.set_generated_object(&resolved, Cow::Borrowed(schema_object));
                         effects.set_generated_dependencies(
                             &resolved,
                             self.generated_dependency_names_from_references(&references),
                         );
                     }
                     let response_zod = format!("{resolved}{chain}");
-                    let status = status_code.parse::<u16>().ok();
-                    let current_empty = endpoint
-                        .get("response")
-                        .and_then(Value::as_str)
-                        .is_some_and(str::is_empty);
-                    if (status.is_some_and(is_success) || status_code == "default") && current_empty
+                    if (status.is_some_and(is_success) || status_code == "default")
+                        && endpoint.response.is_empty()
                     {
-                        endpoint.insert("response".into(), Value::String(response_zod));
-                        endpoint.insert("responseObject".into(), response.clone());
-                        if let Some(description) = response_obj.get("description") {
-                            endpoint.insert("responseDescription".into(), description.clone());
+                        endpoint.response = response_zod;
+                        endpoint.response_object = Some(Cow::Borrowed(response));
+                        if let Some(description) = description() {
+                            endpoint.response_description = Some(description);
                         }
-                    } else if status_code != "default"
-                        && status.is_some_and(|status| !is_success(status))
+                    } else if let Some(status) =
+                        status.filter(|status| status_code != "default" && !is_success(*status))
                     {
-                        let mut error = Map::new();
-                        error.insert("zodSchema".into(), Value::String(response_zod));
-                        error.insert(
-                            "status".into(),
-                            Value::Number(Number::from(status.unwrap())),
-                        );
-                        if let Some(description) = response_obj.get("description") {
-                            error.insert("description".into(), description.clone());
-                        }
                         let mut domain_errors = Vec::new();
                         let mut seen = HashSet::default();
                         self.collect_domain_errors(schema, &mut seen, &mut domain_errors);
-                        if domain_errors.len() == 1 {
-                            error.insert("domainError".into(), domain_errors[0].clone());
-                        }
-                        if !domain_errors.is_empty() {
-                            error.insert("domainErrors".into(), Value::Array(domain_errors));
-                        }
-                        endpoint
-                            .get_mut("errors")
-                            .and_then(Value::as_array_mut)
-                            .unwrap()
-                            .push(Value::Object(error));
+                        endpoint.errors.push(EndpointError {
+                            zod_schema: response_zod,
+                            status,
+                            description: description(),
+                            domain_error: (domain_errors.len() == 1)
+                                .then(|| domain_errors[0].clone()),
+                            domain_errors: (!domain_errors.is_empty()).then_some(domain_errors),
+                        });
                     }
-                } else if status_code != "default"
-                    && status_code
-                        .parse::<u16>()
-                        .ok()
-                        .is_some_and(|status| !is_success(status))
+                } else if let Some(status) =
+                    status.filter(|status| status_code != "default" && !is_success(*status))
                 {
-                    let mut error = Map::new();
-                    error.insert("zodSchema".into(), Value::String("z.void()".into()));
-                    error.insert(
-                        "status".into(),
-                        Value::Number(Number::from(status_code.parse::<u16>().unwrap())),
-                    );
-                    if let Some(description) = response_obj.get("description") {
-                        error.insert("description".into(), description.clone());
-                    }
-                    endpoint
-                        .get_mut("errors")
-                        .and_then(Value::as_array_mut)
-                        .unwrap()
-                        .push(Value::Object(error));
+                    endpoint.errors.push(EndpointError {
+                        zod_schema: "z.void()".into(),
+                        status,
+                        description: description(),
+                        domain_error: None,
+                        domain_errors: None,
+                    });
                 }
             }
         }
-        if endpoint
-            .get("response")
-            .and_then(Value::as_str)
-            .is_some_and(str::is_empty)
-        {
-            endpoint.insert("response".into(), Value::String("z.void()".into()));
+        if endpoint.response.is_empty() {
+            endpoint.response = default_response();
         }
-        if let Some(acl) = self.endpoint_acl(operation, &endpoint) {
-            endpoint.insert("acl".into(), Value::Array(acl));
+        let success_status_codes: Vec<&str> = operation
+            .get("responses")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|responses| responses.keys())
+            .filter(|status_code| status_code.parse::<u16>().is_ok_and(is_success))
+            .map(String::as_str)
+            .collect();
+        if success_status_codes.len() > 1 {
+            let message = format!(
+                "Operation {} has multiple success HTTP status codes: {}",
+                operation_descriptor(operation, &endpoint),
+                success_status_codes
+                    .iter()
+                    .map(|status_code| status_code.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            endpoint.validation_errors.push(ValidationError::new(
+                "multiple-success-status-codes",
+                message,
+            ));
         }
-        Ok(Value::Object(endpoint))
+        let (acl, missing_conditions) = self.endpoint_acl(operation, &endpoint);
+        endpoint.acl = acl;
+        for name in missing_conditions {
+            let message = format!(
+                "Condition property {name} is not found in parameters or body in operation {}",
+                operation_descriptor(operation, &endpoint)
+            );
+            endpoint.validation_errors.push(ValidationError::new(
+                "missing-acl-condition-property",
+                message,
+            ));
+        }
+        let requires_authorization = operation
+            .get("security")
+            .and_then(Value::as_array)
+            .and_then(|security| security.first())
+            .and_then(|requirement| requirement.get("Authorization"))
+            .is_some_and(is_truthy);
+        for (required, status_code) in [
+            (requires_authorization, "401"),
+            (endpoint.first_acl().is_some(), "403"),
+        ] {
+            if required
+                && !endpoint
+                    .response_status_codes
+                    .iter()
+                    .any(|code| code == status_code)
+            {
+                let message = format!(
+                    "Missing HTTP status code {} in operation {}",
+                    status_code,
+                    operation_descriptor(operation, &endpoint)
+                );
+                endpoint
+                    .validation_errors
+                    .push(ValidationError::new("missing-status-code", message));
+            }
+        }
+        Ok(endpoint)
     }
 
+    /// The endpoint's `x-acl` rules, and the condition names no parameter or body property types.
     fn endpoint_acl(
         &self,
         operation: &Map<String, Value>,
-        endpoint: &Map<String, Value>,
-    ) -> Option<Vec<Value>> {
-        let acl = operation.get("x-acl")?.as_array()?;
+        endpoint: &Endpoint<'_>,
+    ) -> (Option<Vec<EndpointAcl>>, Vec<String>) {
+        let mut missing = Vec::new();
+        let Some(acl) = operation.get("x-acl").and_then(Value::as_array) else {
+            return (None, missing);
+        };
         if acl.is_empty() {
-            return None;
+            return (None, missing);
         }
-        Some(
-            acl.iter()
-                .map(|item| {
-                    let mut output = item.as_object().cloned().unwrap_or_default();
-                    let mut condition_types = Vec::new();
-                    if let Some(conditions) = item.get("conditions").and_then(Value::as_object) {
-                        for name in conditions.keys() {
-                            if let Some(info) = self.acl_condition(name, acl, endpoint) {
-                                condition_types.push(info);
-                            }
+        let rules = acl
+            .iter()
+            .map(|item| {
+                let mut rule = item.as_object().cloned().unwrap_or_default();
+                // Derived below; a document value would serialize twice.
+                rule.shift_remove("conditionsTypes");
+                let mut conditions_types = Vec::new();
+                if let Some(conditions) = item.get("conditions").and_then(Value::as_object) {
+                    for name in conditions.keys() {
+                        match self.acl_condition(name, acl, endpoint) {
+                            Some(info) => conditions_types.push(info),
+                            None => missing.push(name.clone()),
                         }
                     }
-                    output.insert("conditionsTypes".into(), Value::Array(condition_types));
-                    Value::Object(output)
-                })
-                .collect(),
-        )
+                }
+                EndpointAcl {
+                    rule,
+                    conditions_types,
+                }
+            })
+            .collect();
+        (Some(rules), missing)
     }
 
-    fn find_property_schema<'b>(&'b self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)> {
+    fn find_property_schema<'b>(
+        &'b self,
+        schema: &'b Value,
+        key: &str,
+    ) -> Option<(&'b Value, bool)> {
         let resolved = self.resolve(schema).unwrap_or(schema);
         let object = resolved.as_object()?;
         if let Some(property) = object.get("properties").and_then(|props| props.get(key)) {
@@ -573,8 +956,8 @@ impl<'a> Context<'a> {
         &self,
         name: &str,
         acl: &[Value],
-        endpoint: &Map<String, Value>,
-    ) -> Option<Value> {
+        endpoint: &Endpoint<'_>,
+    ) -> Option<AclCondition> {
         let condition_path = acl
             .first()?
             .pointer(&format!("/conditions/{name}"))?
@@ -585,7 +968,7 @@ impl<'a> Context<'a> {
             .and_then(|path| path.split_once('.').map(|(_, rest)| rest))
             .unwrap_or(condition_path);
         let segments: Vec<&str> = stripped.split('.').collect();
-        let parameters = endpoint.get("parameters")?.as_array()?;
+        let parameters = &endpoint.parameters;
         let mut schema: Option<&Value> = None;
         let mut required = None;
         let mut info = None;
@@ -595,36 +978,22 @@ impl<'a> Context<'a> {
         let matched_param = if is_explicit_body {
             None
         } else {
-            parameters.iter().find(|parameter| {
-                parameter.get("name").and_then(Value::as_str) == segments.first().copied()
-            })
+            parameters
+                .iter()
+                .find(|parameter| segments.first().copied() == Some(parameter.name.as_str()))
         };
         if let Some(parameter) = matched_param {
-            let parameter_object = parameter.get("parameterObject");
+            let parameter_object = parameter.parameter_object.as_deref();
             required = parameter_object
                 .and_then(|object| object.get("required"))
                 .and_then(Value::as_bool);
             schema = parameter_object.and_then(|object| object.get("schema"));
-            let kind = parameter
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let decapitalized = kind
-                .chars()
-                .next()
-                .map(|first| {
-                    first
-                        .to_lowercase()
-                        .chain(kind.chars().skip(1))
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
-            let raw_param_name = parameter
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            info = Some(format!("{raw_param_name} {decapitalized} parameter"));
-            param_name = Some(crate::render::variable_name(raw_param_name));
+            info = Some(format!(
+                "{} {} parameter",
+                parameter.name,
+                parameter.kind.lowercase()
+            ));
+            param_name = Some(crate::render::variable_name(&parameter.name));
             nested_path = segments
                 .iter()
                 .skip(index + 1)
@@ -633,16 +1002,16 @@ impl<'a> Context<'a> {
             index += 1;
         } else if let Some(body) = parameters
             .iter()
-            .find(|parameter| parameter.get("bodyObject").is_some())
+            .find(|parameter| parameter.body_object.is_some())
         {
-            let body_object = body.get("bodyObject")?;
+            let body_object = body.body_object.as_deref()?;
             let content = body_object.get("content")?.as_object()?;
             let (_, media) = content.iter().find(|(name, _)| is_parameter_media(name))?;
             schema = media.get("schema");
             required = body_object.get("required").and_then(Value::as_bool);
             info = Some(format!(
                 "{} data",
-                if endpoint.get("method").and_then(Value::as_str) == Some("get") {
+                if endpoint.is_get() {
                     "query"
                 } else {
                     "mutation"
@@ -654,14 +1023,12 @@ impl<'a> Context<'a> {
             {
                 index += 1;
             }
-            if let Some(raw_body_name) = body.get("name").and_then(Value::as_str) {
-                param_name = Some(crate::render::variable_name(raw_body_name));
-                nested_path = segments
-                    .iter()
-                    .skip(index)
-                    .map(|seg| (*seg).to_string())
-                    .collect();
-            }
+            param_name = Some(crate::render::variable_name(&body.name));
+            nested_path = segments
+                .iter()
+                .skip(index)
+                .map(|seg| (*seg).to_string())
+                .collect();
         }
         while let Some(current) = schema {
             if index >= segments.len() {
@@ -677,58 +1044,56 @@ impl<'a> Context<'a> {
         if is_nullable_condition_schema(schema) || is_nullable_condition_schema(leaf_schema) {
             required = Some(false);
         }
-        let mut result = Map::new();
-        result.insert("name".into(), Value::String(name.into()));
+        let mut condition = AclCondition {
+            name: name.into(),
+            zod_schema_name: None,
+            schema_type: None,
+            required,
+            info,
+            param_name: None,
+            nested_path: None,
+        };
         if let Some(reference) = leaf_schema.get("$ref").and_then(Value::as_str) {
-            result.insert(
-                "zodSchemaName".into(),
-                Value::String(schema_name(
-                    reference.rsplit('/').next().unwrap_or_default(),
-                    &self.options.schema_suffix,
-                )),
-            );
-        } else if let Some(schema_type) = leaf_schema.get("type") {
-            let resolved_type = schema_type
-                .as_str()
-                .filter(|ty| !ty.is_empty())
-                .or_else(|| {
-                    schema_type.as_array().and_then(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .find(|ty| *ty != "null")
-                    })
+            condition.zod_schema_name = Some(schema_name(
+                reference.rsplit('/').next().unwrap_or_default(),
+                &self.options.schema_suffix,
+            ));
+        } else {
+            // A type array keeps its first non-null member; anything else is `unknown`.
+            let resolved_type = leaf_schema
+                .get("type")
+                .and_then(|schema_type| {
+                    schema_type
+                        .as_str()
+                        .filter(|ty| !ty.is_empty())
+                        .or_else(|| {
+                            schema_type.as_array().and_then(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .find(|ty| *ty != "null")
+                            })
+                        })
                 })
                 .unwrap_or("unknown");
-            result.insert("type".into(), Value::String(resolved_type.into()));
-        } else {
-            result.insert("type".into(), Value::String("unknown".into()));
-        }
-        if let Some(required) = required {
-            result.insert("required".into(), Value::Bool(required));
-        }
-        if let Some(info) = info {
-            result.insert("info".into(), Value::String(info));
+            condition.schema_type = Some(Value::String(resolved_type.into()));
         }
         if let Some(param_name) = param_name {
             if !nested_path.is_empty() || param_name != crate::render::variable_name(name) {
-                result.insert("paramName".into(), Value::String(param_name));
-                result.insert(
-                    "nestedPath".into(),
-                    Value::Array(nested_path.into_iter().map(Value::String).collect()),
-                );
+                condition.param_name = Some(param_name);
+                condition.nested_path = Some(nested_path);
             }
         }
-        Some(Value::Object(result))
+        Some(condition)
     }
 
-    fn body_parameter<E: Effects>(
+    fn body_parameter<E: Effects<'a>>(
         &self,
-        raw_body: &Value,
+        raw_body: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<(Value, String)>, String> {
+    ) -> Result<Option<(EndpointParameter<'a>, String)>, String> {
         let body = self.resolve(raw_body).unwrap_or(raw_body);
         let Some(body_obj) = body.as_object() else {
             return Ok(None);
@@ -773,7 +1138,7 @@ impl<'a> Context<'a> {
             self.resolve_schema_name(naming, actual, code.clone(), Some(&fallback), &indexed.tag)?;
         if naming.get("$ref").is_none() && complexity(actual) >= COMPLEXITY_THRESHOLD {
             effects.set_generated_schema(resolved.clone(), code, &indexed.tag);
-            effects.set_generated_object(&resolved, actual);
+            effects.set_generated_object(&resolved, Cow::Borrowed(actual));
             effects.set_generated_dependencies(
                 &resolved,
                 self.generated_dependency_names_from_references(&references),
@@ -784,15 +1149,20 @@ impl<'a> Context<'a> {
         } else {
             format!("{resolved}{chain}")
         };
-        let mut parameter = Map::new();
-        parameter.insert("name".into(), Value::String("data".into()));
-        parameter.insert("type".into(), Value::String("Body".into()));
-        if let Some(description) = body_obj.get("description") {
-            parameter.insert("description".into(), description.clone());
-        }
-        parameter.insert("zodSchema".into(), Value::String(zod));
-        parameter.insert("bodyObject".into(), body.clone());
-        Ok(Some((Value::Object(parameter), media_type.clone())))
+        let parameter = EndpointParameter {
+            name: "data".into(),
+            kind: ParameterKind::Body,
+            description: body_obj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            zod_schema: zod,
+            body_object: Some(Cow::Borrowed(body)),
+            parameter_object: None,
+            parameter_sorting_enum_schema_name: None,
+            resolved_schema_type: None,
+        };
+        Ok(Some((parameter, media_type.clone())))
     }
 
     fn merged_parameters(&self, indexed: &IndexedOperation<'a>) -> Vec<&'a Value> {
@@ -820,13 +1190,13 @@ impl<'a> Context<'a> {
         values.into_iter().map(|(_, value)| value).collect()
     }
 
-    fn parameter<E: Effects>(
+    fn parameter<E: Effects<'a>>(
         &self,
-        raw: &Value,
+        raw: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<EndpointParameter<'a>>, String> {
         let param = self.resolve(raw).unwrap_or(raw);
         let Some(obj) = param.as_object() else {
             return Ok(None);
@@ -845,6 +1215,7 @@ impl<'a> Context<'a> {
         } else {
             obj.get("schema").unwrap_or(&Value::Null)
         };
+        let document_schema = schema;
         let mut described_schema;
         let schema = if self.options.with_description {
             described_schema = schema.clone();
@@ -919,34 +1290,37 @@ impl<'a> Context<'a> {
         };
         if naming.get("$ref").is_none() && complexity(actual) >= COMPLEXITY_THRESHOLD {
             effects.set_generated_schema(zod.clone(), composed_code, &indexed.tag);
-            effects.set_generated_object(&zod, actual);
+            // `actual` is the document's schema unless it is the local copy carrying the
+            // parameter's description.
+            let object = match self.resolve(schema) {
+                Some(target) => Cow::Borrowed(target),
+                None if self.options.with_description => Cow::Owned(actual.clone()),
+                None => Cow::Borrowed(document_schema),
+            };
+            effects.set_generated_object(&zod, object);
             effects.set_generated_dependencies(
                 &zod,
                 self.generated_dependency_names_from_references(&references),
             );
         }
-        let mut result = Map::new();
-        result.insert(
-            "name".into(),
-            Value::String(if location == "path" {
+        let mut result = EndpointParameter {
+            name: if location == "path" {
                 path_param_name(name)
             } else {
                 name.into()
-            }),
-        );
-        result.insert(
-            "type".into(),
-            Value::String(
-                match location {
-                    "header" => "Header",
-                    "query" => "Query",
-                    _ => "Path",
-                }
-                .into(),
-            ),
-        );
-        result.insert("zodSchema".into(), Value::String(zod));
-        result.insert("parameterObject".into(), param.clone());
+            },
+            kind: match location {
+                "header" => ParameterKind::Header,
+                "query" => ParameterKind::Query,
+                _ => ParameterKind::Path,
+            },
+            description: None,
+            zod_schema: zod,
+            body_object: None,
+            parameter_object: Some(Cow::Borrowed(param)),
+            parameter_sorting_enum_schema_name: None,
+            resolved_schema_type: None,
+        };
         if let Some(enum_names) = obj
             .get("x-enumNames")
             .or_else(|| schema.get("x-enumNames"))
@@ -957,10 +1331,7 @@ impl<'a> Context<'a> {
                 &fallback,
                 &format!("{}{}", self.options.enum_suffix, self.options.schema_suffix),
             );
-            result.insert(
-                "parameterSortingEnumSchemaName".into(),
-                Value::String(enum_name.clone()),
-            );
+            result.parameter_sorting_enum_schema_name = Some(enum_name.clone());
             let enum_code = format!(
                 "z.enum([{}])",
                 enum_names
@@ -972,10 +1343,10 @@ impl<'a> Context<'a> {
             );
             effects.set_generated_schema(enum_name, enum_code, &indexed.tag);
         }
-        Ok(Some(Value::Object(result)))
+        Ok(Some(result))
     }
 
-    fn resolve<'b>(&'b self, value: &'b Value) -> Option<&'b Value> {
+    fn resolve(&self, value: &Value) -> Option<&'a Value> {
         let reference = value.get("$ref")?.as_str()?;
         reference.strip_prefix('#')?;
         self.resolver.resolve_ref(reference)
@@ -985,7 +1356,7 @@ impl<'a> Context<'a> {
         &'b self,
         schema: &'b Value,
         seen: &mut HashSet<usize>,
-        out: &mut Vec<Value>,
+        out: &mut Vec<DomainError>,
     ) {
         let mut current = schema;
         while current.get("$ref").and_then(Value::as_str).is_some() {
@@ -1003,9 +1374,7 @@ impl<'a> Context<'a> {
             return;
         }
         if let (Some(domain), Some(code)) = (
-            current
-                .get("x-domain-error-domain")
-                .and_then(Value::as_str),
+            current.get("x-domain-error-domain").and_then(Value::as_str),
             current
                 .pointer("/properties/code/enum/0")
                 .filter(|value| value.is_number() || value.is_string()),
@@ -1015,16 +1384,14 @@ impl<'a> Context<'a> {
                 .and_then(Value::as_array)
                 .is_some_and(|values| values.len() == 1)
             {
-                let mut domain_error = Map::new();
-                domain_error.insert("domain".into(), Value::String(domain.into()));
-                domain_error.insert("code".into(), code.clone());
-                if let Some(name) = current
-                    .get("x-domain-error-name")
-                    .and_then(Value::as_str)
-                {
-                    domain_error.insert("name".into(), Value::String(name.into()));
-                }
-                out.push(Value::Object(domain_error));
+                out.push(DomainError {
+                    domain: domain.into(),
+                    code: code.clone(),
+                    name: current
+                        .get("x-domain-error-name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
             }
         }
         for key in ["anyOf", "oneOf"] {
@@ -1066,7 +1433,7 @@ impl<'a> Context<'a> {
             .unwrap_or(code))
     }
 
-    fn register_reference_schema<E: Effects>(
+    fn register_reference_schema<E: Effects<'a>>(
         &self,
         schema: &Value,
         tag: &str,
@@ -1079,13 +1446,13 @@ impl<'a> Context<'a> {
     }
 }
 
-impl Apply<'_, '_> {
-    fn replay(&self, effect: Effect) -> Result<(), String> {
+impl<'a> Apply<'_, 'a> {
+    fn replay(&self, effect: Effect<'a>) -> Result<(), String> {
         match effect {
             Effect::Reference(reference, tag) => self.register_reference(&reference, &tag)?,
             Effect::Usage(reference, tag) => self.register_reference_usage(&reference, &tag),
             Effect::Schema(name, code, tag) => self.set_generated_schema(name, code, &tag),
-            Effect::Object(name, schema) => self.set_generated_object(&name, &schema),
+            Effect::Object(name, schema) => self.set_generated_object(&name, schema),
             Effect::Dependencies(name, dependencies) => {
                 self.set_generated_dependencies(&name, dependencies)
             }
@@ -1100,12 +1467,12 @@ impl Apply<'_, '_> {
         );
     }
 
-    fn set_generated_object(&self, name: &str, schema: &Value) {
+    fn set_generated_object(&self, name: &str, schema: Cow<'a, Value>) {
         self.state
             .generated_objects
             .borrow_mut()
             .entry(name.to_string())
-            .or_insert_with(|| schema.clone());
+            .or_insert_with(|| schema.into_owned());
     }
 
     fn set_generated_schema(&self, name: String, code: String, tag: &str) {
@@ -1365,7 +1732,7 @@ fn naming_schema(compiler: &ZodCompiler, schema: &Value) -> Option<Value> {
         .map(|reference| {
             let mut object = Map::new();
             object.insert("$ref".into(), Value::String(reference));
-            Value::Object(object)
+            Value::Object(Box::new(object))
         })
 }
 
@@ -1601,11 +1968,6 @@ fn is_string_like(schema: &Value) -> bool {
             .is_some_and(|items| items.iter().any(is_string_like))
     })
 }
-fn copy_optional_string(from: &Map<String, Value>, to: &mut Map<String, Value>, key: &str) {
-    if let Some(value) = from.get(key) {
-        to.insert(key.into(), value.clone());
-    }
-}
 fn replace_path(path: &str) -> String {
     let mut output = String::with_capacity(path.len());
     let mut remaining = path;
@@ -1648,11 +2010,13 @@ fn path_param_name(name: &str) -> String {
         .collect::<String>()
         .replace('#', "_")
 }
-fn add_missing_path_parameters(path: &str, parameters: &mut Vec<Value>) {
-    let names: HashSet<String> = parameters
-        .iter()
-        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
-        .collect();
+/// Adds a string parameter for each `:name` in the path no parameter declares; returns their names.
+fn add_missing_path_parameters(
+    path: &str,
+    parameters: &mut Vec<EndpointParameter<'_>>,
+) -> Vec<String> {
+    let names: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
+    let mut missing = Vec::new();
     let bytes = path.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -1671,16 +2035,47 @@ fn add_missing_path_parameters(path: &str, parameters: &mut Vec<Value>) {
         }
         let name = &path[start..end];
         if !names.contains(name) {
-            parameters.push(crate::json!({"name":name,"type":"Path","zodSchema":"z.string()","parameterObject":{"name":name,"required":true,"in":"path","schema":{"type":"string"}}}));
+            missing.push(name.to_string());
+            parameters.push(EndpointParameter {
+                name: name.into(),
+                kind: ParameterKind::Path,
+                description: None,
+                zod_schema: "z.string()".into(),
+                body_object: None,
+                parameter_object: Some(Cow::Owned(crate::json!({"name":name,"required":true,"in":"path","schema":{"type":"string"}}))),
+                parameter_sorting_enum_schema_name: None,
+                resolved_schema_type: None,
+            });
         }
         index = end;
     }
+    missing
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn operation_ids_are_valid_when_camel_case_leaves_them_unchanged() {
+        for (operation_id, expected) in [
+            ("listItems", "listItems"),
+            ("list_items$", "list_items$"),
+            ("list-items", "listItems"),
+            ("list--items", "listItems"),
+            ("list items-", "listItems"),
+            ("a-$b", "a$b"),
+            ("1list", "list"),
+            ("-list", "list"),
+            ("Items.list", "ItemsList"),
+        ] {
+            assert_eq!(
+                invalid_variable_name_characters_to_camel(operation_id),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn schema_complexity_preserves_inline_and_named_boundaries() {

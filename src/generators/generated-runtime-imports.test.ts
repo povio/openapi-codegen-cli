@@ -3,7 +3,6 @@ import type { OpenAPIV3 } from "openapi-types";
 import { describe, expect, it } from "vitest";
 
 import { DEFAULT_GENERATE_OPTIONS } from "./const/options.const";
-import { generateCodeFromOpenAPIDoc } from "./generateCodeFromOpenAPIDoc";
 
 const packageRoot = "@povio/openapi-codegen-cli";
 const runtimeSubpaths: Record<string, string> = {
@@ -61,68 +60,55 @@ describe("emitted runtime package imports", () => {
       modelsInCommon: true,
       tsNamespaces: true,
     };
-    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(fixture()), false, options);
-    expect(nativeFiles).toBeDefined();
-    for (const files of [generateCodeFromOpenAPIDoc(fixture(), options), nativeFiles!]) {
-      const query = files.find((file) => file.fileName.endsWith("items.queries.ts"));
-      expect(query?.content).toContain(`from "${expected}";`);
-      expect(query?.content).not.toContain(`from "${packageRoot}";`);
-    }
+    const files = generateFilesFromNativeOpenAPI(JSON.stringify(fixture()), false, options);
+    const query = files.find((file) => file.fileName.endsWith("items.queries.ts"));
+    expect(query?.content).toContain(`from "${expected}";`);
+    expect(query?.content).not.toContain(`from "${packageRoot}";`);
   });
 
-  for (const inlineEndpoints of [false, true]) {
-    for (const standalone of [false, true]) {
-      it(`uses dedicated subpaths (inlineEndpoints=${inlineEndpoints}, standalone=${standalone})`, () => {
-        const files = generateCodeFromOpenAPIDoc(fixture(), {
-          ...DEFAULT_GENERATE_OPTIONS,
-          output: "runtime-import-test",
-          inlineEndpoints,
-          standalone,
-          mutationEffects: true,
-          mutationDefaultOnError: true,
-          acl: true,
-          checkAcl: true,
-          workspaceContext: ["workspaceId"],
-        });
-        const violations: string[] = [];
-        const runtimeBindings = new Set<string>();
-        for (const file of files) {
-          // Generated imports are top-level declarations terminated by semicolons.
-          for (const match of file.content.matchAll(/^import\s+(?:(.*?)\s+from\s+)?["']([^"']+)["'];/gms)) {
-            const [, clause, from] = match;
-            if (from !== packageRoot && !from.startsWith(`${packageRoot}/`)) continue;
-            if (clause?.trimStart().startsWith("type ")) continue;
-            const named = clause?.match(/\{([^}]+)\}/s)?.[1];
-            const bindings = named
-              ? named
-                  .split(",")
-                  .map((binding) => binding.trim())
-                  .filter((binding) => binding && !binding.startsWith("type "))
-                  .map((binding) => binding.split(/\s+as\s+/)[0])
-              : [clause ? "<default or namespace>" : "<side effect>"];
-            for (const binding of bindings) {
-              runtimeBindings.add(binding);
-              const expected = runtimeSubpaths[binding];
-              if (from === packageRoot || (expected && from !== `${packageRoot}/${expected}`)) {
-                violations.push(
-                  `${file.fileName}: ${binding} from ${from}; expected /${expected ?? "<dedicated subpath>"}`,
-                );
-              }
+  for (const standalone of [false, true]) {
+    it(`uses dedicated subpaths (standalone=${standalone})`, () => {
+      const files = generateFilesFromNativeOpenAPI(JSON.stringify(fixture()), false, {
+        ...DEFAULT_GENERATE_OPTIONS,
+        output: "runtime-import-test",
+        standalone,
+        mutationEffects: true,
+        mutationDefaultOnError: true,
+        acl: true,
+        checkAcl: true,
+      });
+      const violations: string[] = [];
+      const runtimeBindings = new Set<string>();
+      for (const file of files) {
+        // Generated imports are top-level declarations terminated by semicolons.
+        for (const match of file.content.matchAll(/^import\s+(?:(.*?)\s+from\s+)?["']([^"']+)["'];/gms)) {
+          const [, clause, from] = match;
+          if (from !== packageRoot && !from.startsWith(`${packageRoot}/`)) continue;
+          if (clause?.trimStart().startsWith("type ")) continue;
+          const named = clause?.match(/\{([^}]+)\}/s)?.[1];
+          const bindings = named
+            ? named
+                .split(",")
+                .map((binding) => binding.trim())
+                .filter((binding) => binding && !binding.startsWith("type "))
+                .map((binding) => binding.split(/\s+as\s+/)[0])
+            : [clause ? "<default or namespace>" : "<side effect>"];
+          for (const binding of bindings) {
+            runtimeBindings.add(binding);
+            const expected = runtimeSubpaths[binding];
+            if (from === packageRoot || (expected && from !== `${packageRoot}/${expected}`)) {
+              violations.push(
+                `${file.fileName}: ${binding} from ${from}; expected /${expected ?? "<dedicated subpath>"}`,
+              );
             }
           }
         }
-        // Prove the fixture activates the transport, mutation, ACL and workspace paths.
-        expect([...runtimeBindings]).toEqual(
-          expect.arrayContaining([
-            "RestClient",
-            "useMutationEffects",
-            "OpenApiQueryConfig",
-            "useAclCheck",
-            "useWorkspaceContext",
-          ]),
-        );
-        expect(violations).toEqual([]);
-      });
-    }
+      }
+      // Prove the fixture activates the transport, mutation and ACL paths.
+      expect([...runtimeBindings]).toEqual(
+        expect.arrayContaining(["RestClient", "useMutationEffects", "OpenApiQueryConfig", "useAclCheck"]),
+      );
+      expect(violations).toEqual([]);
+    });
   }
 });

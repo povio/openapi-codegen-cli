@@ -1,5 +1,5 @@
 import { TEMPLATE_DATA_FILE_PATH } from "@/generators/const/deps.const";
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import { Endpoint } from "@/generators/types/endpoint";
 import { GenerateType, Import } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";

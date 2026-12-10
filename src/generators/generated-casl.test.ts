@@ -5,10 +5,10 @@ import { dirname, join } from "node:path";
 import type { OpenAPIV3 } from "openapi-types";
 import { describe, expect, it } from "vitest";
 
+import { generateFilesFromNativeOpenAPI } from "../native/generateFilesFromNativeOpenAPI";
 import { compileNativeData } from "../native/native-bindings";
 
 import { DEFAULT_GENERATE_OPTIONS } from "./const/options.const";
-import { generateCodeFromOpenAPIDoc } from "./generateCodeFromOpenAPIDoc";
 import { trimTrailingWhitespace } from "./utils/string.utils";
 
 function fixture(withAcl: boolean): OpenAPIV3.Document {
@@ -39,7 +39,6 @@ describe("generated CASL 7 ACL", () => {
       try {
         const document = fixture(withAcl);
         const source = JSON.stringify(document);
-        const nativeSource = process.env.OPENAPI_CODEGEN_NATIVE === "1" ? { source, yaml: false } : undefined;
         const options = {
           ...DEFAULT_GENERATE_OPTIONS,
           output,
@@ -48,20 +47,18 @@ describe("generated CASL 7 ACL", () => {
           tsNamespaces: false,
           importPath: "relative" as const,
         };
-        const files = generateCodeFromOpenAPIDoc(document, options, undefined, nativeSource).filter((file) =>
+        const files = generateFilesFromNativeOpenAPI(source, false, options).filter((file) =>
           /app\.ability\.ts$|\.acl\.ts$/.test(file.fileName),
         );
         const appAbility = files.find((file) => file.fileName.endsWith("app.ability.ts"));
         expect(appAbility).toBeDefined();
         expect(appAbility!.content).not.toContain("PureAbility");
-        if (nativeSource) {
-          const native = compileNativeData(source, false, JSON.stringify(options)).data as {
-            renderedShared: Record<string, string>;
-          };
-          expect(native.renderedShared.appAcl).toContain("AppAbility = Ability<");
-          // The public generation boundary trims trailing whitespace from every rendered file.
-          expect(appAbility!.content).toBe(trimTrailingWhitespace(native.renderedShared.appAcl));
-        }
+        const native = compileNativeData(source, false, JSON.stringify(options)).data as {
+          renderedShared: Record<string, string>;
+        };
+        expect(native.renderedShared.appAcl).toContain("AppAbility = Ability<");
+        // The public generation boundary trims trailing whitespace from every rendered file.
+        expect(appAbility!.content).toBe(trimTrailingWhitespace(native.renderedShared.appAcl));
         const domainAcl = files.find((file) => file.fileName.endsWith(".acl.ts"));
         expect(Boolean(domainAcl)).toBe(withAcl);
         for (const file of files) {

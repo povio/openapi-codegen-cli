@@ -3,12 +3,10 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { parse } from "yaml";
 
 import { generateFilesFromNativeOpenAPI } from "../native/generateFilesFromNativeOpenAPI";
 
 import { DEFAULT_GENERATE_OPTIONS } from "./const/options.const";
-import { generateCodeFromOpenAPIDoc } from "./generateCodeFromOpenAPIDoc";
 import { GenerateOptions } from "./types/options";
 
 const root = process.cwd();
@@ -173,27 +171,19 @@ function typecheck(output: string) {
   return spawnSync(join(root, "node_modules/.bin/tsrs"), ["-p", "tsconfig.json"], { cwd: output, encoding: "utf8" });
 }
 
-const backends = ["typescript", "native"] as const;
-
-function generate(backend: (typeof backends)[number], source: string, options: GenerateOptions) {
-  return backend === "typescript"
-    ? generateCodeFromOpenAPIDoc(parse(source), options)
-    : generateFilesFromNativeOpenAPI(source, true, options);
+function generate(source: string, options: GenerateOptions) {
+  return generateFilesFromNativeOpenAPI(source, true, options);
 }
 
 describe("generated QueryModuleMutations", () => {
-  test.each(
-    [true, false].flatMap((tsNamespaces) =>
-      (["typescript", "native"] as const).map((backend) => ({ tsNamespaces, backend })),
-    ),
-  )(
-    "types invalidation map callbacks ($backend, namespaces: $tsNamespaces)",
-    async ({ tsNamespaces, backend }) => {
+  test.each([true, false])(
+    "types invalidation map callbacks (namespaces: %s)",
+    async (tsNamespaces) => {
       const output = await mkdtemp(join(tmpdir(), "invalidation-map-"));
       try {
         const source = await readFile(join(root, "test/petstore.yaml"), "utf8");
         await writeGenerated(
-          generate(backend, source, {
+          generate(source, {
             ...DEFAULT_GENERATE_OPTIONS,
             output: join(output, "data"),
             tsNamespaces,
@@ -214,49 +204,41 @@ describe("generated QueryModuleMutations", () => {
 });
 
 describe("multiple generated clients", () => {
-  test.each(backends)(
-    "typecheck together in one program ($0)",
-    async (backend) => {
-      const output = await mkdtemp(join(tmpdir(), "multiple-clients-"));
-      try {
-        const options: GenerateOptions = { ...DEFAULT_GENERATE_OPTIONS, importPath: "relative" };
-        const petstore = await readFile(join(root, "test/petstore.yaml"), "utf8");
-        await writeGenerated(generate(backend, petstore, { ...options, output: join(output, "a") }));
-        await writeGenerated(generate(backend, JSON.stringify(secondSpec), { ...options, output: join(output, "b") }));
-        await writeFile(join(output, "twoClients.ts"), twoClients);
-        await writeTsconfig(output);
+  test("typecheck together in one program", async () => {
+    const output = await mkdtemp(join(tmpdir(), "multiple-clients-"));
+    try {
+      const options: GenerateOptions = { ...DEFAULT_GENERATE_OPTIONS, importPath: "relative" };
+      const petstore = await readFile(join(root, "test/petstore.yaml"), "utf8");
+      await writeGenerated(generate(petstore, { ...options, output: join(output, "a") }));
+      await writeGenerated(generate(JSON.stringify(secondSpec), { ...options, output: join(output, "b") }));
+      await writeFile(join(output, "twoClients.ts"), twoClients);
+      await writeTsconfig(output);
 
-        const result = typecheck(output);
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      } finally {
-        await rm(output, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
+      const result = typecheck(output);
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    } finally {
+      await rm(output, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("media upload hooks", () => {
-  test.each(backends)(
-    "typecheck whether or not the response declares method ($0)",
-    async (backend) => {
-      const output = await mkdtemp(join(tmpdir(), "media-upload-"));
-      try {
-        await writeGenerated(
-          generate(backend, JSON.stringify(mediaUploadSpec), {
-            ...DEFAULT_GENERATE_OPTIONS,
-            output: join(output, "data"),
-            importPath: "relative",
-          }),
-        );
-        await writeTsconfig(output);
+  test("typecheck whether or not the response declares method", async () => {
+    const output = await mkdtemp(join(tmpdir(), "media-upload-"));
+    try {
+      await writeGenerated(
+        generate(JSON.stringify(mediaUploadSpec), {
+          ...DEFAULT_GENERATE_OPTIONS,
+          output: join(output, "data"),
+          importPath: "relative",
+        }),
+      );
+      await writeTsconfig(output);
 
-        const result = typecheck(output);
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      } finally {
-        await rm(output, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
+      const result = typecheck(output);
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    } finally {
+      await rm(output, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

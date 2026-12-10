@@ -8,7 +8,6 @@ import { generateFilesFromNativeOpenAPI } from "../native/generateFilesFromNativ
 
 import { DEFAULT_GENERATE_OPTIONS } from "./const/options.const";
 import { resolveConfig } from "./core/resolveConfig";
-import { generateCodeFromOpenAPIDoc } from "./generateCodeFromOpenAPIDoc";
 import { GenerateOptions } from "./types/options";
 
 const root = process.cwd();
@@ -106,12 +105,15 @@ const getOptions = (overrides: Partial<GenerateOptions> = {}) =>
     },
   });
 
+const generate = (document: unknown, options: GenerateOptions) =>
+  generateFilesFromNativeOpenAPI(JSON.stringify(document), false, options);
+
 const getQueries = (files: { fileName: string; content: string }[]) =>
   files.find(({ fileName }) => fileName.endsWith("items.queries.ts"))!.content;
 
 describe("cursor infinite queries", () => {
   test("cursor endpoints page by the returned cursor, page endpoints by page number", () => {
-    const queries = getQueries(generateCodeFromOpenAPIDoc(spec as never, getOptions()));
+    const queries = getQueries(generate(spec, getOptions()));
 
     expect(queries).toContain(
       'itemsListInfinite: (limit?: number, order?: string) => [...keys.all, "/items", "infinite", limit, order, "cursor-v1"] as const,',
@@ -147,7 +149,7 @@ describe("cursor infinite queries", () => {
       JSON.stringify(spec).replaceAll('"cursor"', '"after"').replaceAll('"nextCursor"', '"next-cursor"'),
     );
     const queries = getQueries(
-      generateCodeFromOpenAPIDoc(
+      generate(
         renamed,
         getOptions({
           infiniteQueryParamNames: { page: "page", cursor: "after" },
@@ -165,9 +167,7 @@ describe("cursor infinite queries", () => {
       'getNextPageParam: ({ "next-cursor": nextCursor }: Awaited<ReturnType<typeof ItemsApi.itemsList>>) => nextCursor ?? undefined,',
     );
 
-    const disabled = getQueries(
-      generateCodeFromOpenAPIDoc(spec as never, getOptions({ infiniteQueryParamNames: { page: "page", cursor: "" } })),
-    );
+    const disabled = getQueries(generate(spec, getOptions({ infiniteQueryParamNames: { page: "page", cursor: "" } })));
     expect(disabled).not.toContain("cursor-v1");
     expect(disabled).not.toContain("itemsMessagesInfinite");
     // `/items` still has `page`, so it is page-number paginated.
@@ -180,33 +180,15 @@ describe("cursor infinite queries", () => {
       if (param.name === name) param.required = true;
     }
     const options = getOptions();
-    const files = generateCodeFromOpenAPIDoc(required as never, options);
-    const queries = getQueries(files);
+    const queries = getQueries(generate(required, options));
     expect(queries).not.toContain('"/items", "infinite", limit, order, "cursor-v1"');
-    expect(generateFilesFromNativeOpenAPI(JSON.stringify(required), false, options)).toEqual(files);
   });
 
   test.each([
-    { name: "full native", overrides: {} },
     { name: "native rest client", overrides: { restClient: "native" as const, lazySchemas: true } },
     { name: "jsdoc", overrides: { generateJsDoc: true, tsNamespaces: false } },
-  ])("renders identically in both renderers: $name", ({ overrides }) => {
-    const options = getOptions(overrides);
-    const expected = generateCodeFromOpenAPIDoc(spec as never, options);
-    expect(getQueries(expected)).toContain("cursor-v1");
-    expect(generateFilesFromNativeOpenAPI(JSON.stringify(spec), false, options)).toEqual(expected);
-  });
-
-  // These options render the natively extracted endpoints with the TypeScript query generator.
-  test.each([
-    { name: "workspace context", overrides: { workspaceContext: ["threadId"] } },
-    { name: "inline endpoints", overrides: { inlineEndpoints: true } },
-  ])("renders identically with native extraction: $name", ({ overrides }) => {
-    const options = getOptions(overrides);
-    const source = JSON.stringify(spec);
-    const expected = generateCodeFromOpenAPIDoc(spec as never, options);
-    expect(getQueries(expected)).toContain("cursor-v1");
-    expect(generateCodeFromOpenAPIDoc(spec as never, options, undefined, { source, yaml: false })).toEqual(expected);
+  ])("renders cursor pagination: $name", ({ overrides }) => {
+    expect(getQueries(generate(spec, getOptions(overrides)))).toContain("cursor-v1");
   });
 });
 
@@ -285,8 +267,7 @@ describe("generated cursor infinite hooks typecheck", () => {
           infiniteQueries: true,
           restClient,
         };
-        const files = generateCodeFromOpenAPIDoc(spec as never, options);
-        expect(generateFilesFromNativeOpenAPI(JSON.stringify(spec), false, options)).toEqual(files);
+        const files = generate(spec, options);
         const result = await typecheck(output, files);
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
       } finally {

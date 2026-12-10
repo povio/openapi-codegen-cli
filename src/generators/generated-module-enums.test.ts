@@ -7,12 +7,9 @@ import { OpenAPIV3 } from "openapi-types";
 import { describe, expect, test } from "vitest";
 
 import { DEFAULT_GENERATE_OPTIONS } from "./const/options.const";
-import { SchemaResolver } from "./core/SchemaResolver.class";
-import { getZodSchema } from "./core/zod/getZodSchema";
 import { getNativeBindings } from "../native/native-bindings";
 import { getTagFileName } from "./utils/generate/generate.utils";
 import { GenerateType } from "./types/generate";
-import { generateCodeFromOpenAPIDoc } from "./generateCodeFromOpenAPIDoc";
 
 function makeDoc(namedEnum: boolean): OpenAPIV3.Document {
   const error = (domainError: boolean): OpenAPIV3.SchemaObject => ({
@@ -60,29 +57,13 @@ function makeDoc(namedEnum: boolean): OpenAPIV3.Document {
 
 describe("generated module enum references", () => {
   test.each([
-    { modelsInModules: false, values: ["error"] },
-    { modelsInModules: true, values: ["error", "success"] },
-  ])("preserves enum reuse outside module singletons (%j)", ({ modelsInModules, values }) => {
-    const doc = makeDoc(true);
-    const schema: OpenAPIV3.SchemaObject = { type: "string", enum: values };
-    doc.components!.schemas!.ErrorStatusEnum = schema;
-    const options = { ...DEFAULT_GENERATE_OPTIONS, modelsInModules };
-    const resolver = new SchemaResolver(doc, options);
-    const code = getZodSchema({ schema, resolver, tag: "BusinessPartners" }).getCodeString("BusinessPartners", options);
-    expect(code).toContain("ErrorStatusEnumSchema");
-    expect(code).not.toContain("z.enum");
-  });
-
-  test.each(
-    [
-      { namedEnum: true, tsNamespaces: true },
-      { namedEnum: false, tsNamespaces: true },
-      { namedEnum: true, tsNamespaces: false },
-      { namedEnum: false, tsNamespaces: false },
-    ].flatMap((options) => ["typescript", "native"].map((backend) => ({ ...options, backend }))),
-  )(
-    "loads and validates a minified bundle ($backend, named: $namedEnum, namespaces: $tsNamespaces)",
-    async ({ namedEnum, tsNamespaces, backend }) => {
+    { namedEnum: true, tsNamespaces: true },
+    { namedEnum: false, tsNamespaces: true },
+    { namedEnum: true, tsNamespaces: false },
+    { namedEnum: false, tsNamespaces: false },
+  ])(
+    "loads and validates a minified bundle (named: $namedEnum, namespaces: $tsNamespaces)",
+    async ({ namedEnum, tsNamespaces }) => {
       const output = await mkdtemp(join(tmpdir(), "module-enums-"));
       try {
         const doc = makeDoc(namedEnum);
@@ -98,19 +79,16 @@ describe("generated module enum references", () => {
           modelsOnly: true,
           importPath: "relative" as const,
         };
-        const files =
-          backend === "typescript"
-            ? generateCodeFromOpenAPIDoc(doc, options)
-            : Object.entries(
-                (
-                  getNativeBindings().compileData(JSON.stringify(doc), false, JSON.stringify(options)).data as {
-                    renderedModels: Record<string, string>;
-                  }
-                ).renderedModels,
-              ).map(([tag, content]) => ({
-                fileName: join(output, getTagFileName({ tag, type: GenerateType.Models, options })),
-                content,
-              }));
+        const files = Object.entries(
+          (
+            getNativeBindings().compileData(JSON.stringify(doc), false, JSON.stringify(options)).data as {
+              renderedModels: Record<string, string>;
+            }
+          ).renderedModels,
+        ).map(([tag, content]) => ({
+          fileName: join(output, getTagFileName({ tag, type: GenerateType.Models, options })),
+          content,
+        }));
         await symlink(join(process.cwd(), "node_modules"), join(output, "node_modules"), "dir");
         for (const file of files) {
           await mkdir(dirname(file.fileName), { recursive: true });

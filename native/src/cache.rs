@@ -92,11 +92,16 @@ fn weight(value: &Value) -> usize {
         Value::Array(values) => values
             .iter()
             .fold(0usize, |n, v| n.saturating_add(weight(v))),
-        Value::Object(values) => values.iter().fold(0usize, |n, (k, v)| {
-            n.saturating_add(k.capacity())
-                .saturating_add(96)
-                .saturating_add(weight(v))
-        }),
+        // The map is boxed, so its header is not part of `size_of::<Value>()`.
+        Value::Object(values) => {
+            values
+                .iter()
+                .fold(std::mem::size_of_val(&**values), |n, (k, v)| {
+                    n.saturating_add(k.capacity())
+                        .saturating_add(96)
+                        .saturating_add(weight(v))
+                })
+        }
         _ => 0,
     })
 }

@@ -20,14 +20,16 @@ const optionsByPrototype = new WeakMap<object, Record<string, ResolvedCliOption>
 
 export function CliOption(properties: CliOptionProperties) {
   return (target: object, propertyKey: string) => {
-    optionsByPrototype.set(target, {
-      ...optionsByPrototype.get(target),
-      [propertyKey]: {
-        ...properties,
-        describe: properties.envAlias ? `${properties.describe || ""} [${properties.envAlias}]` : properties.describe,
-        type: properties.type ?? "string",
-      },
-    });
+    let options = optionsByPrototype.get(target);
+    if (!options) {
+      options = {};
+      optionsByPrototype.set(target, options);
+    }
+    options[propertyKey] = {
+      ...properties,
+      describe: properties.envAlias ? `${properties.describe || ""} [${properties.envAlias}]` : properties.describe,
+      type: properties.type ?? "string",
+    };
   };
 }
 

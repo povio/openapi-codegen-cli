@@ -7,15 +7,26 @@ use crate::json::{Map, Value};
 pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::error::Error>> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     if yaml {
-        let value: serde_yaml::Value = serde_yaml::from_str(source)?;
-        return Ok(crate::json::to_value(value)?);
+        // Extensionless URLs (`/docs-json`, `/v3/api-docs`) arrive flagged as YAML but usually
+        // serve JSON. JSON is far quicker to parse, and serde_yaml rejects valid JSON such as
+        // surrogate-pair escapes, so try it first; a YAML flow mapping falls through.
+        if source.trim_start().starts_with('{')
+            && let Ok(document) = parse_json(source)
+        {
+            return Ok(document);
+        }
+        return crate::yaml::parse(source);
     }
+    parse_json(source)
+}
+
+fn parse_json(source: &str) -> Result<Value, Box<dyn std::error::Error>> {
     if source.len() >= PARALLEL_PARSE_MIN_BYTES
         && let Some(document) = parse_json_in_parallel(source)
     {
         return Ok(document);
     }
-    Ok(serde_json::from_str(source)?)
+    Ok(sonic_rs::from_str(source)?)
 }
 
 /// Below this, splitting the document costs more than it saves.
@@ -101,13 +112,20 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
             }
         }
     }
-    let parse = |range: &Range<usize>| serde_json::from_str::<Value>(&source[range.clone()]).ok();
+    let parse = |range: &Range<usize>| sonic_rs::from_str::<Value>(&source[range.clone()]).ok();
     let parsed: Vec<Option<Value>> =
         crate::render_pool::install(|| units.par_iter().map(parse).collect())
             .unwrap_or_else(|_| units.iter().map(parse).collect());
     let mut values = parsed.into_iter();
     let mut next = || values.next().flatten();
-    let key = |range: &Range<usize>| serde_json::from_str::<String>(&source[range.clone()]).ok();
+    let key = |range: &Range<usize>| {
+        let raw = &source[range.start + 1..range.end - 1];
+        if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
+            Some(raw.to_string())
+        } else {
+            serde_json::from_str::<String>(&source[range.clone()]).ok()
+        }
+    };
 
     let mut document = Map::with_capacity(root.len());
     for (entry, plan) in root.iter().zip(plans) {
@@ -118,7 +136,7 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                 for entry in &entries {
                     map.insert(key(&entry.key)?, next()?);
                 }
-                Value::Object(map)
+                Value::Object(Box::new(map))
             }
             Plan::Components(sections) => {
                 let mut components = Map::with_capacity(sections.len());
@@ -129,19 +147,19 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                             for entry in &entries {
                                 map.insert(key(&entry.key)?, next()?);
                             }
-                            Value::Object(map)
+                            Value::Object(Box::new(map))
                         }
                         None => next()?,
                     };
                     components.insert(key(&section_key)?, section);
                 }
-                Value::Object(components)
+                Value::Object(Box::new(components))
             }
         };
         // Like serde_json, a repeated key keeps its first position and takes the last value.
         document.insert(key(&entry.key)?, value);
     }
-    Some(Value::Object(document))
+    Some(Value::Object(Box::new(document)))
 }
 
 /// A `components` section: its raw key, its entries when it is an object, and its whole value.
@@ -278,6 +296,16 @@ mod tests {
         // Pad with a large ignored string so the parallel path is taken.
         let padding = "x".repeat(PARALLEL_PARSE_MIN_BYTES);
         format!(r#"{{"padding":"{padding}",{}"#, &document[1..])
+    }
+
+    #[test]
+    fn json_flagged_as_yaml_is_parsed_as_json() {
+        // serde_yaml rejects the surrogate-pair escape; JSON accepts it.
+        let document = parse_document(r#" {"info":{"title":"\ud83d\ude00"}}"#, true).unwrap();
+        assert_eq!(document["info"]["title"].as_str(), Some("\u{1f600}"));
+        // A YAML flow mapping is not JSON and still parses as YAML.
+        let document = parse_document("{info: {title: api}}", true).unwrap();
+        assert_eq!(document["info"]["title"].as_str(), Some("api"));
     }
 
     #[test]

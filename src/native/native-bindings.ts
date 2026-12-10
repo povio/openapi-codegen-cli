@@ -80,23 +80,12 @@ function getNativePath() {
   const binaryName = `openapi-codegen-native-${process.platform}-${process.arch}.node`;
   const candidates = [path.join(moduleDir, binaryName), path.resolve(moduleDir, "../../dist", binaryName)];
   nativePath = candidates.find(existsSync);
-  if (!nativePath) throw new Error("Native OpenAPI codegen module is not built. Run `bun run build:native`.");
-  return nativePath;
-}
-
-export function hasNativeBindings() {
-  try {
-    getNativeBindings();
-    return true;
-  } catch {
-    return false;
+  if (!nativePath) {
+    throw new Error(
+      `The OpenAPI codegen native module (${binaryName}) is missing. Run \`bun run build:native\` in a source checkout, or install a release that ships a binary for ${process.platform}-${process.arch}.`,
+    );
   }
-}
-
-export function shouldUseNativeCodegen() {
-  if (process.env.OPENAPI_CODEGEN_NATIVE === "0") return false;
-  if (process.env.OPENAPI_CODEGEN_NATIVE === "1") return true;
-  return hasNativeBindings();
+  return nativePath;
 }
 
 export function getNativeBindings(): NativeBindings {

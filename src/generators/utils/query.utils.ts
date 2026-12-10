@@ -1,4 +1,4 @@
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import { Endpoint } from "@/generators/types/endpoint";
 
 import { isGetEndpoint, isPaginatedGetEndpoint } from "./endpoint.utils";

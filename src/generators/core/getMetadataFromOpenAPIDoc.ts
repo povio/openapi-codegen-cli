@@ -13,12 +13,14 @@ import { isMediaTypeAllowed, isParamMediaTypeAllowed } from "@/generators/utils/
 import { isMutation, isQuery } from "@/generators/utils/query.utils";
 import { formatTag } from "@/generators/utils/tag.utils";
 import { getSchemaTsMetaType, getTsTypeBase } from "@/generators/utils/ts.utils";
+import { getDataFromNativeOpenAPIDoc, type SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 
-import { getDataFromOpenAPIDoc } from "./getDataFromOpenAPIDoc";
-import { SchemaResolver } from "./SchemaResolver.class";
-
-export async function getMetadataFromOpenAPIDoc(openApiDoc: OpenAPIV3.Document, options: GenerateOptions) {
-  const { resolver, data } = await getDataFromOpenAPIDoc(openApiDoc, options);
+export async function getMetadataFromOpenAPIDoc(
+  openApiDoc: OpenAPIV3.Document,
+  options: GenerateOptions,
+  nativeSource?: { source: string; yaml: boolean },
+) {
+  const { resolver, data } = getDataFromNativeOpenAPIDoc(openApiDoc, options, nativeSource, false);
 
   const models: ModelMetadata[] = [];
   const queries: QueryMetadata[] = [];

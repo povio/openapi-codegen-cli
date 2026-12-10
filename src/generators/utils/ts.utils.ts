@@ -1,7 +1,7 @@
 import { OpenAPIV3 } from "openapi-types";
 
 import { COMPOSITE_KEYWORDS } from "@/generators/const/openapi.const";
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import { GenerateType } from "@/generators/types/generate";
 import { TsMetaType, TsObjectMetaType, TsProperty, TsType, TsTypeBase } from "@/generators/types/metadata";
 import { PrimitiveType } from "@/generators/types/openapi";

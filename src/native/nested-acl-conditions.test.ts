@@ -2,10 +2,13 @@ import { OpenAPIV3 } from "openapi-types";
 import { describe, expect, test } from "vitest";
 
 import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
-import { generateCodeFromOpenAPIDoc } from "@/generators/generateCodeFromOpenAPIDoc";
 import { GenerateOptions } from "@/generators/types/options";
 
 import { generateFilesFromNativeOpenAPI } from "./generateFilesFromNativeOpenAPI";
+
+function generate(doc: OpenAPIV3.Document, options: GenerateOptions) {
+  return generateFilesFromNativeOpenAPI(JSON.stringify(doc), false, options);
+}
 
 function buildNestedAclConditionsDoc(): OpenAPIV3.Document {
   return {
@@ -179,7 +182,7 @@ function buildNestedAclConditionsDoc(): OpenAPIV3.Document {
   };
 }
 
-describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native parity)", () => {
+describe("nested ACL condition paths in renderAclCheckCall", () => {
   const options: GenerateOptions = {
     ...(DEFAULT_GENERATE_OPTIONS as GenerateOptions),
     output: "output",
@@ -187,18 +190,13 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
     checkAcl: true,
   };
 
-  test("resolves nested $query.filter.*, $body.*, and renamed $params.* paths identically in JS and Rust", () => {
+  test("resolves nested $query.filter.*, $body.*, and renamed $params.* paths", () => {
     const doc = buildNestedAclConditionsDoc();
-    const jsFiles = generateCodeFromOpenAPIDoc(doc, options);
-    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(doc), false, options);
+    const files = generate(doc, options);
 
-    expect(nativeFiles).toEqual(jsFiles);
-
-    const clubsAcl = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubs.acl.ts"))!.content;
-    const clubsQueries = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubs.queries.ts"))!.content;
-    const transfersQueries = jsFiles.find(({ fileName }) =>
-      fileName.endsWith("commonClubTransfers.queries.ts"),
-    )!.content;
+    const clubsAcl = files.find(({ fileName }) => fileName.endsWith("commonClubs.acl.ts"))!.content;
+    const clubsQueries = files.find(({ fileName }) => fileName.endsWith("commonClubs.queries.ts"))!.content;
+    const transfersQueries = files.find(({ fileName }) => fileName.endsWith("commonClubTransfers.queries.ts"))!.content;
 
     // Optional parent query param keeps nested condition optional so `filter?.industryId` typechecks
     expect(clubsAcl).toContain("export const canUsePaginate = (\n  object?: { industryId?: string,  }");
@@ -272,14 +270,11 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
       },
     };
 
-    const jsFiles = generateCodeFromOpenAPIDoc(doc, options);
-    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(doc), false, options);
+    const files = generate(doc, options);
 
-    expect(nativeFiles).toEqual(jsFiles);
-
-    const acl = jsFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
-    const ability = jsFiles.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
-    const queries = jsFiles.find(({ fileName }) => fileName.endsWith("employeePermissions.queries.ts"))!.content;
+    const acl = files.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
+    const ability = files.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
+    const queries = files.find(({ fileName }) => fileName.endsWith("employeePermissions.queries.ts"))!.content;
 
     expect(acl).not.toContain("context?: ,");
     expect(acl).not.toContain("scope?: ,");
@@ -307,7 +302,7 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
         },
       },
     };
-    const refFilesTs = generateCodeFromOpenAPIDoc(refDoc, { ...options, importPath: "ts", tsPath: "@/data" });
+    const refFilesTs = generate(refDoc, { ...options, importPath: "ts", tsPath: "@/data" });
     const refAcl = refFilesTs.find(({ fileName }) => fileName.endsWith("employeePermissions.acl.ts"))!.content;
     const refAbilityTs = refFilesTs.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
     expect(refAcl).toContain("context?: EmployeePermissionsModels.PermissionContext,");
@@ -318,7 +313,7 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
     );
     expect(refAbilityTs).not.toContain('from "./employeePermissions.models"');
 
-    const refFilesRelative = generateCodeFromOpenAPIDoc(refDoc, { ...options, importPath: "relative" });
+    const refFilesRelative = generate(refDoc, { ...options, importPath: "relative" });
     const refAbilityRelative = refFilesRelative.find(({ fileName }) => fileName.endsWith("app.ability.ts"))!.content;
     expect(refAbilityRelative).toContain(
       'import { EmployeePermissionsModels } from "../employeePermissions/employeePermissions.models";',
@@ -328,7 +323,7 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
     // Verify modelsInCommon / modelsInModules with splitByTags: app.ability.ts must still import
     // EmployeePermissionsModels from the tag's models file (never AclModels from ./acl.models).
     for (const modelMode of [{ modelsInCommon: true }, { modelsInModules: true }] as const) {
-      const proxyFilesRelative = generateCodeFromOpenAPIDoc(refDoc, {
+      const proxyFilesRelative = generate(refDoc, {
         ...options,
         ...modelMode,
         splitByTags: true,
@@ -343,7 +338,7 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
       expect(proxyAbilityRelative).not.toContain("AclModels");
       expect(proxyAbilityRelative).not.toContain("./acl.models");
 
-      const proxyFilesTs = generateCodeFromOpenAPIDoc(refDoc, {
+      const proxyFilesTs = generate(refDoc, {
         ...options,
         ...modelMode,
         splitByTags: true,
@@ -359,7 +354,7 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
     }
   });
 
-  test("coalesces nullish and nullable ACL conditions with ?? undefined in JS and Rust", () => {
+  test("coalesces nullish and nullable ACL conditions with ?? undefined", () => {
     const nullishOptions: GenerateOptions = {
       ...options,
       replaceOptionalWithNullish: true,
@@ -385,16 +380,11 @@ describe("nested ACL condition paths in renderAclCheckCall (JS + Rust native par
       },
     };
 
-    const jsFiles = generateCodeFromOpenAPIDoc(nullableDoc, nullishOptions);
-    const nativeFiles = generateFilesFromNativeOpenAPI(JSON.stringify(nullableDoc), false, nullishOptions);
+    const files = generate(nullableDoc, nullishOptions);
 
-    expect(nativeFiles).toEqual(jsFiles);
-
-    const clubsQueries = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubs.queries.ts"))!.content;
-    const transfersAcl = jsFiles.find(({ fileName }) => fileName.endsWith("commonClubTransfers.acl.ts"))!.content;
-    const transfersQueries = jsFiles.find(({ fileName }) =>
-      fileName.endsWith("commonClubTransfers.queries.ts"),
-    )!.content;
+    const clubsQueries = files.find(({ fileName }) => fileName.endsWith("commonClubs.queries.ts"))!.content;
+    const transfersAcl = files.find(({ fileName }) => fileName.endsWith("commonClubTransfers.acl.ts"))!.content;
+    const transfersQueries = files.find(({ fileName }) => fileName.endsWith("commonClubTransfers.queries.ts"))!.content;
 
     // Optional top-level query param coalesces null -> undefined when replaceOptionalWithNullish is true
     expect(clubsQueries).toContain("checkAcl(CommonClubsAcl.canUseGetByClub({ clubId: clubId ?? undefined } ));");

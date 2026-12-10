@@ -15,8 +15,15 @@ if (command === "cargo" && existsSync(brewRustup)) {
     toolchainBin = path.dirname(command);
   }
 }
-const release = process.env.OPENAPI_NATIVE_FAST_BUILD !== "1";
-const args = ["build", ...(release ? ["--release"] : []), "--manifest-path", manifest];
+// "fast" (default): optimized, no LTO, incremental. "release": fat LTO, used for published
+// binaries. "dev": unoptimized, quickest to compile.
+const profile =
+  process.env.OPENAPI_NATIVE_BUILD_PROFILE || (process.env.OPENAPI_NATIVE_FAST_BUILD === "1" ? "dev" : "fast");
+if (!["fast", "release", "dev"].includes(profile)) {
+  console.error(`Unknown OPENAPI_NATIVE_BUILD_PROFILE "${profile}". Use "fast", "release", or "dev".`);
+  process.exit(1);
+}
+const args = ["build", "--profile", profile, "--manifest-path", manifest];
 const result = spawnSync(command, args, {
   cwd: root,
   env: toolchainBin ? { ...process.env, PATH: `${toolchainBin}:${process.env.PATH ?? ""}` } : process.env,
@@ -32,7 +39,7 @@ const libraryName =
     : process.platform === "darwin"
       ? "libopenapi_codegen_native.dylib"
       : "libopenapi_codegen_native.so";
-const source = path.join(root, "native", "target", release ? "release" : "debug", libraryName);
+const source = path.join(root, "native", "target", profile === "dev" ? "debug" : profile, libraryName);
 const outputDir = path.join(root, "dist");
 mkdirSync(outputDir, { recursive: true });
 const output = path.join(outputDir, `openapi-codegen-native-${process.platform}-${process.arch}.node`);

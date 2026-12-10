@@ -1,4 +1,4 @@
-import { SchemaResolver } from "@/generators/core/SchemaResolver.class";
+import type { SchemaResolver } from "@/native/getDataFromNativeOpenAPIDoc";
 import { AclConditionsPropertyType, Endpoint } from "@/generators/types/endpoint";
 import { GenerateType, GenerateTypeParams, Import } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";

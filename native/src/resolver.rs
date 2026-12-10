@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::json::{Map, Value};
 use indexmap::IndexMap as BaseIndexMap;
 use regex::Regex;
@@ -223,7 +225,7 @@ fn collect_ordered_dependencies(
         if extract_enums {
             let mut inline_values = HashSet::default();
             if let Some(object) = schema.as_object() {
-                for (key, value) in object {
+                for (key, value) in object.iter() {
                     if !crate::zod::is_stray_array_keyword(object, key) {
                         collect_inline_enum_values(value, &mut inline_values);
                     }
@@ -271,7 +273,7 @@ fn collect_inline_enum_values(value: &Value, values: &mut HashSet<String>) {
             if let Some(code) = crate::zod::enum_code(value) {
                 values.insert(code);
             }
-            for (key, value) in object {
+            for (key, value) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_inline_enum_values(value, values);
                 }
@@ -369,8 +371,10 @@ fn collect_ordered_refs(value: &Value, refs: &mut Vec<String>, seen: &mut HashSe
     };
     if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
         let reference = autocorrect_ref(reference);
-        if seen.insert(reference.clone()) {
-            refs.push(reference);
+        if !seen.contains(reference.as_ref()) {
+            let owned = reference.into_owned();
+            seen.insert(owned.clone());
+            refs.push(owned);
         }
     }
     if let Some(items) = ["allOf", "anyOf", "oneOf"]
@@ -455,7 +459,7 @@ fn collect_duplicate_enum_tags(
                     }
                 }
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_duplicate_enum_tags(child, enum_ref_by_code, tags, additions);
                 }
@@ -563,9 +567,9 @@ struct OperationNameIndex {
 fn assign_unique_names(operations: &mut [IndexedOperation<'_>], options: &GenerateOptions) {
     // Match the JavaScript index: path-derived names are evaluated in the current
     // operation's context, not at each candidate's own path.
-    let mut indexes: HashMap<String, [OperationNameIndex; 2]> = HashMap::default();
+    let mut indexes: HashMap<&str, [OperationNameIndex; 2]> = HashMap::default();
     for operation in operations.iter() {
-        let tag_indexes = indexes.entry(operation.tag.clone()).or_default();
+        let tag_indexes = indexes.entry(operation.tag.as_str()).or_default();
         for (index, keep_tag) in tag_indexes.iter_mut().zip([false, true]) {
             if operation
                 .operation
@@ -577,16 +581,15 @@ fn assign_unique_names(operations: &mut [IndexedOperation<'_>], options: &Genera
                 index.path_source_count += 1;
                 continue;
             }
-            let context = IndexedOperation {
-                path: "",
-                method: "",
-                operation: operation.operation,
-                tag: operation.tag.clone(),
-                name: String::new(),
-                path_parameters: None,
-            };
-            let (name, reserved_fallback) =
-                resolve_operation_name(&context, options, keep_tag, false);
+            let (name, reserved_fallback) = resolve_operation_name_parts(
+                "",
+                "",
+                operation.operation,
+                &operation.tag,
+                options,
+                keep_tag,
+                false,
+            );
             if reserved_fallback {
                 index.reserved_fallback_count += 1;
             } else {
@@ -595,20 +598,31 @@ fn assign_unique_names(operations: &mut [IndexedOperation<'_>], options: &Genera
         }
     }
     let empty_operation = Map::new();
-    for operation in operations.iter_mut() {
+    let mut assigned = Vec::with_capacity(operations.len());
+    for operation in operations.iter() {
         let mut unique = None;
-        for (index, keep_tag) in indexes[&operation.tag].iter().zip([false, true]) {
-            let name = operation_name(operation, options, keep_tag, false);
-            let path_context = IndexedOperation {
-                path: operation.path,
-                method: operation.method,
-                operation: &empty_operation,
-                tag: operation.tag.clone(),
-                name: String::new(),
-                path_parameters: None,
-            };
+        for (index, keep_tag) in indexes[operation.tag.as_str()].iter().zip([false, true]) {
+            let name = resolve_operation_name_parts(
+                operation.path,
+                operation.method,
+                operation.operation,
+                &operation.tag,
+                options,
+                keep_tag,
+                false,
+            )
+            .0;
             let path_matches = index.path_source_count > 0
-                && operation_name(&path_context, options, keep_tag, false) == name;
+                && resolve_operation_name_parts(
+                    operation.path,
+                    operation.method,
+                    &empty_operation,
+                    &operation.tag,
+                    options,
+                    keep_tag,
+                    false,
+                )
+                .0 == name;
             let reserved_matches = index.reserved_fallback_count > 0
                 && format!(
                     "{}{}",
@@ -631,38 +645,39 @@ fn assign_unique_names(operations: &mut [IndexedOperation<'_>], options: &Genera
                 break;
             }
         }
-        operation.name = unique.unwrap_or_else(|| operation_name(operation, options, true, true));
+        assigned.push(unique.unwrap_or_else(|| {
+            resolve_operation_name_parts(
+                operation.path,
+                operation.method,
+                operation.operation,
+                &operation.tag,
+                options,
+                true,
+                true,
+            )
+            .0
+        }));
+    }
+    for (operation, name) in operations.iter_mut().zip(assigned) {
+        operation.name = name;
     }
 }
 
-fn operation_name(
-    operation: &IndexedOperation<'_>,
-    options: &GenerateOptions,
-    keep_tag: bool,
-    keep_prefix: bool,
-) -> String {
-    resolve_operation_name(operation, options, keep_tag, keep_prefix).0
-}
-
-fn resolve_operation_name(
-    operation: &IndexedOperation<'_>,
+fn resolve_operation_name_parts(
+    path: &str,
+    method: &str,
+    operation: &Map<String, Value>,
+    tag: &str,
     options: &GenerateOptions,
     keep_tag: bool,
     keep_prefix: bool,
 ) -> (String, bool) {
     let mut name = operation
-        .operation
         .get("operationId")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(invalid_identifier)
-        .unwrap_or_else(|| {
-            format!(
-                "{}{}",
-                operation.method,
-                path_to_variable_name(operation.path)
-            )
-        });
+        .unwrap_or_else(|| format!("{method}{}", path_to_variable_name(path)));
     if !options.remove_operation_prefix_ending_with.is_empty() {
         if keep_prefix {
             name = name
@@ -681,22 +696,15 @@ fn resolve_operation_name(
         }
     }
     if (options.ts_namespaces || options.tree_shakeable_namespaces) && !keep_tag {
-        let without_tag = remove_word(&name, &operation.tag);
+        let without_tag = remove_word(&name, tag);
         if without_tag.is_empty() {
-            name = operation.method.to_string();
-        } else if !RESERVED.contains(&without_tag.as_str()) {
+            name = method.to_string();
+        } else if RESERVED.binary_search(&without_tag.as_str()).is_err() {
             name = without_tag;
         }
     }
-    if RESERVED.contains(&name.as_str()) {
-        (
-            format!(
-                "{}{}",
-                operation.method,
-                path_to_variable_name(operation.path)
-            ),
-            true,
-        )
+    if RESERVED.binary_search(&name.as_str()).is_ok() {
+        (format!("{method}{}", path_to_variable_name(path)), true)
     } else {
         (name, false)
     }
@@ -707,29 +715,43 @@ fn collect_schema_tags(
     operations: &[IndexedOperation<'_>],
     deep: &HashMap<String, HashSet<String>>,
 ) -> HashMap<String, HashSet<String>> {
-    let mut result: HashMap<String, HashSet<String>> = HashMap::default();
+    // Deduplicate direct refs per tag first so repeated operations in the same tag
+    // only expand transitive `deep` dependencies once per (tag, ref).
+    let mut refs_by_tag: HashMap<&str, HashSet<String>> = HashMap::default();
+    let mut visited_components: HashSet<String> = HashSet::default();
     for operation in operations {
-        let mut refs = HashSet::default();
+        let refs = refs_by_tag.entry(operation.tag.as_str()).or_default();
         if let Some(params) = operation.operation.get("parameters") {
-            collect_operation_schema_refs(document, params, &mut refs, &mut HashSet::default());
+            visited_components.clear();
+            collect_operation_schema_refs(document, params, refs, &mut visited_components);
         }
         if let Some(body) = operation.operation.get("requestBody") {
-            collect_operation_schema_refs(document, body, &mut refs, &mut HashSet::default());
+            visited_components.clear();
+            collect_operation_schema_refs(document, body, refs, &mut visited_components);
         }
         if let Some(responses) = operation.operation.get("responses") {
-            collect_operation_schema_refs(document, responses, &mut refs, &mut HashSet::default());
+            visited_components.clear();
+            collect_operation_schema_refs(document, responses, refs, &mut visited_components);
         }
+    }
+    let mut result: HashMap<String, HashSet<String>> = HashMap::default();
+    let mut insert_tag = |reference: &str, tag: &str| {
+        if let Some(tags) = result.get_mut(reference) {
+            if !tags.contains(tag) {
+                tags.insert(tag.to_string());
+            }
+        } else {
+            let mut tags = HashSet::default();
+            tags.insert(tag.to_string());
+            result.insert(reference.to_string(), tags);
+        }
+    };
+    for (tag, refs) in refs_by_tag {
         for reference in refs {
-            result
-                .entry(reference.clone())
-                .or_default()
-                .insert(operation.tag.clone());
+            insert_tag(&reference, tag);
             if let Some(children) = deep.get(&reference) {
                 for child in children {
-                    result
-                        .entry(child.clone())
-                        .or_default()
-                        .insert(operation.tag.clone());
+                    insert_tag(child, tag);
                 }
             }
         }
@@ -748,17 +770,22 @@ fn collect_operation_schema_refs(
             if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
                 let reference = autocorrect_ref(reference);
                 if reference.starts_with("#/components/schemas/") {
-                    refs.insert(reference);
+                    if !refs.contains(reference.as_ref()) {
+                        refs.insert(reference.into_owned());
+                    }
                     return;
                 }
-                if visited_components.insert(reference.clone()) {
-                    if let Some(resolved) = resolve_pointer(document, &reference) {
+                if !visited_components.contains(reference.as_ref()) {
+                    let owned = reference.into_owned();
+                    let resolved = resolve_pointer(document, &owned);
+                    visited_components.insert(owned);
+                    if let Some(resolved) = resolved {
                         collect_operation_schema_refs(document, resolved, refs, visited_components);
                     }
                 }
                 return;
             }
-            for (key, child) in object {
+            for (key, child) in object.iter() {
                 if !crate::zod::is_stray_array_keyword(object, key) {
                     collect_operation_schema_refs(document, child, refs, visited_components);
                 }
@@ -779,13 +806,13 @@ fn resolve_pointer<'a>(document: &'a Value, reference: &str) -> Option<&'a Value
         .and_then(|pointer| document.pointer(pointer))
 }
 
-fn autocorrect_ref(reference: &str) -> String {
+fn autocorrect_ref(reference: &str) -> Cow<'_, str> {
     if reference.starts_with("#/") {
-        reference.to_string()
+        Cow::Borrowed(reference)
     } else if let Some(rest) = reference.strip_prefix('#') {
-        format!("#/{rest}")
+        Cow::Owned(format!("#/{rest}"))
     } else {
-        reference.to_string()
+        Cow::Borrowed(reference)
     }
 }
 

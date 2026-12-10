@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 import { z } from "zod";
 
-import { renderParityCase } from "../../scripts/renderer-parity-cases";
+import { renderScenario } from "./test-scenarios";
 
 const oddValues = ['a"b', "c\\d", "line\nbreak", "普通", "x*/y", "\u0001 "];
 
@@ -46,31 +46,24 @@ const document = {
   },
 };
 
-afterEach(() => vi.unstubAllEnvs());
-
-const render = (renderer: "js" | "native") => {
-  vi.stubEnv("OPENAPI_CODEGEN_NATIVE", renderer === "native" ? "1" : "0");
-  const result = renderParityCase(
-    JSON.stringify(document),
-    {
-      name: "literals",
-      options: {
-        splitByTags: true,
-        tsNamespaces: false,
-        excludeRedundantZodSchemas: false,
-        generateJsDoc: true,
-        extractEnums: false,
-      },
+const render = () => {
+  const result = renderScenario(JSON.stringify(document), {
+    name: "literals",
+    options: {
+      splitByTags: true,
+      tsNamespaces: false,
+      excludeRedundantZodSchemas: false,
+      generateJsDoc: true,
+      extractEnums: false,
     },
-    renderer,
-  );
-  expect(result.route).toBe(renderer === "native" ? "full-native" : "js");
+  });
+  expect(result.route).toBe("native");
   return result.files;
 };
 
 // Components no operation uses are rendered in the common models.
-const renderModels = (renderer: "js" | "native") =>
-  render(renderer)
+const renderModels = () =>
+  render()
     .filter((file) => file.fileName.endsWith(".models.ts"))
     .map((file) => file.content)
     .join("\n");
@@ -83,55 +76,47 @@ const evaluate = (models: string, name: string, scope: Record<string, z.ZodType>
 };
 
 describe("schema literals and documentation text", () => {
-  test("renderers produce identical output", () => {
-    expect(render("native")).toEqual(render("js"));
+  test("string enum values are escaped string literals", () => {
+    const models = renderModels();
+    const odd = evaluate(models, "OddSchema") as z.ZodEnum;
+    expect(odd.options).toEqual(oddValues);
+    const literals = evaluate(models, "LiteralsSchema");
+    expect(literals.parse({ inline: 'q"' })).toEqual({ inline: 'q"', fallback: 'd"\\' });
+    expect(literals.safeParse({ inline: "q" }).success).toBe(false);
   });
 
-  for (const renderer of ["js", "native"] as const) {
-    describe(renderer, () => {
-      test("string enum values are escaped string literals", () => {
-        const models = renderModels(renderer);
-        const odd = evaluate(models, "OddSchema") as z.ZodEnum;
-        expect(odd.options).toEqual(oddValues);
-        const literals = evaluate(models, "LiteralsSchema");
-        expect(literals.parse({ inline: 'q"' })).toEqual({ inline: 'q"', fallback: 'd"\\' });
-        expect(literals.safeParse({ inline: "q" }).success).toBe(false);
-      });
+  test("prefixItems render as tuples", () => {
+    const models = renderModels();
+    const pair = evaluate(models, "PairSchema");
+    expect(pair.safeParse(["a", 1]).success).toBe(true);
+    for (const value of [["a", 1, 2], [1, "a"], [true]]) {
+      expect(pair.safeParse(value).success).toBe(false);
+    }
+    const tagged = evaluate(models, "TaggedSchema", { ItemSchema: evaluate(models, "ItemSchema") });
+    expect(tagged.safeParse([{ id: "1" }, true, false]).success).toBe(true);
+    expect(tagged.safeParse([{ id: "1" }, "x"]).success).toBe(false);
+    expect(evaluate(models, "OpenSchema").safeParse(["a", 1, null]).success).toBe(true);
+    expect(evaluate(models, "EmptySchema").safeParse([1]).success).toBe(false);
+  });
 
-      test("prefixItems render as tuples", () => {
-        const models = renderModels(renderer);
-        const pair = evaluate(models, "PairSchema");
-        expect(pair.safeParse(["a", 1]).success).toBe(true);
-        for (const value of [["a", 1, 2], [1, "a"], [true]]) {
-          expect(pair.safeParse(value).success).toBe(false);
-        }
-        const tagged = evaluate(models, "TaggedSchema", { ItemSchema: evaluate(models, "ItemSchema") });
-        expect(tagged.safeParse([{ id: "1" }, true, false]).success).toBe(true);
-        expect(tagged.safeParse([{ id: "1" }, "x"]).success).toBe(false);
-        expect(evaluate(models, "OpenSchema").safeParse(["a", 1, null]).success).toBe(true);
-        expect(evaluate(models, "EmptySchema").safeParse([1]).success).toBe(false);
-      });
+  test("unknown values are typed unknown, never any", () => {
+    const files = render();
+    const models = renderModels();
+    expect(models).toContain("free: z.object({}).catchall(z.unknown())");
+    expect(models).toContain("untyped: z.array(z.unknown())");
+    expect(models).toContain(".rest(z.unknown())");
+    for (const { content } of files) {
+      expect(content).not.toMatch(/\bz\.any\(|:\s*any\b|\bas any\b|<any>/);
+    }
+  });
 
-      test("unknown values are typed unknown, never any", () => {
-        const files = render(renderer);
-        const models = renderModels(renderer);
-        expect(models).toContain("free: z.object({}).catchall(z.unknown())");
-        expect(models).toContain("untyped: z.array(z.unknown())");
-        expect(models).toContain(".rest(z.unknown())");
-        for (const { content } of files) {
-          expect(content).not.toMatch(/\bz\.any\(|:\s*any\b|\bas any\b|<any>/);
-        }
-      });
-
-      test("descriptions cannot end a JSDoc comment early", () => {
-        for (const { content } of render(renderer)) {
-          // Every block comment must end at its own closing line, so no documentation text survives.
-          const code = content.replace(/\/\*[\s\S]*?\*\//g, "");
-          expect(code).not.toContain("closes");
-        }
-        const queries = render(renderer).find((file) => file.fileName.endsWith(".queries.ts"))!.content;
-        expect(queries).toContain(" * @summary Summary *\\/ closes");
-      });
-    });
-  }
+  test("descriptions cannot end a JSDoc comment early", () => {
+    for (const { content } of render()) {
+      // Every block comment must end at its own closing line, so no documentation text survives.
+      const code = content.replace(/\/\*[\s\S]*?\*\//g, "");
+      expect(code).not.toContain("closes");
+    }
+    const queries = render().find((file) => file.fileName.endsWith(".queries.ts"))!.content;
+    expect(queries).toContain(" * @summary Summary *\\/ closes");
+  });
 });
