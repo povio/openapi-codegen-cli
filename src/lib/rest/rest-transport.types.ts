@@ -30,6 +30,7 @@ export interface TransportRequestConfig<IsRawRes extends boolean = false> {
   responseType?: RestResponseType;
   rawResponse?: IsRawRes;
   allowInvalidResponseData?: boolean;
+  validateResponse?: boolean;
   onUploadProgress?: (progress: UploadProgress) => void;
 }
 

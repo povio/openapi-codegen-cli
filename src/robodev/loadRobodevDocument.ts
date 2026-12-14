@@ -6,8 +6,7 @@ import type { OpenAPIV3 } from "openapi-types";
 import { resolveConfig } from "@/generators/core/resolveConfig";
 import { runGenerate } from "@/generators/run/generate.runner";
 import { IncrementalCache } from "@/generators/run/incremental-cache";
-import { findProjectFormatter } from "@/generators/run/oxfmt-formatter";
-import type { GenerateAfterWriteHook, GenerateFileFormatter } from "@/generators/types/generate";
+import type { GenerateAfterWriteHook } from "@/generators/types/generate";
 import type { GenerateOptions } from "@/generators/types/options";
 import { removeStaleGeneratedFiles, writeGenerateFileData } from "@/generators/utils/file.utils";
 import { Profiler } from "@/helpers/profile.helper";
@@ -435,13 +434,11 @@ export async function loadRobodevDocument(options: LoadRobodevDocumentOptions): 
 export async function generateFromRobodev({
   robodev,
   config,
-  formatGeneratedFile,
   onAfterWrite,
   profiler = new Profiler(process.env.OPENAPI_CODEGEN_PROFILE === "1"),
 }: {
   robodev: LoadRobodevDocumentOptions;
   config: Partial<GenerateOptions>;
-  formatGeneratedFile?: GenerateFileFormatter;
   onAfterWrite?: GenerateAfterWriteHook;
   profiler?: Profiler;
 }) {
@@ -453,7 +450,6 @@ export async function generateFromRobodev({
         ...config,
       },
       openApiDoc: loaded.document,
-      formatGeneratedFile,
       onAfterWrite,
       profiler,
     });
@@ -481,12 +477,7 @@ export async function generateFromRobodev({
   );
 
   const outputExists = existsSync(resolvedConfig.output);
-  const projectFormatter =
-    !formatGeneratedFile && resolvedConfig.format
-      ? profiler.runSync("format.find", () => findProjectFormatter(resolvedConfig.output, resolvedConfig.formatter))
-      : undefined;
-  const formatterId = formatGeneratedFile ? "custom" : (projectFormatter?.fingerprint ?? "");
-  const cache = resolvedConfig.incremental ? new IncrementalCache(resolvedConfig.output, formatterId) : undefined;
+  const cache = resolvedConfig.incremental ? new IncrementalCache(resolvedConfig.output) : undefined;
 
   if (resolvedConfig.clearOutput) {
     profiler.runSync("files.removeStaleGenerated", () => {
@@ -495,28 +486,17 @@ export async function generateFromRobodev({
   }
 
   const changedFiles = cache ? profiler.runSync("incremental.diff", () => cache.changedFiles(filesData)) : filesData;
-  const perFileFormatter =
-    changedFiles.length > 0
-      ? (formatGeneratedFile ??
-        (projectFormatter?.load ? await profiler.runAsync("format.load", () => projectFormatter.load!()) : undefined))
-      : undefined;
 
   const writtenPaths = await profiler.runAsync("files.write", () =>
     writeGenerateFileData(changedFiles, {
-      formatGeneratedFile: perFileFormatter,
       skipExistingCheck: !outputExists,
     }),
   );
 
-  if (writtenPaths.length > 0) {
-    if (projectFormatter?.formatBatch) {
-      await profiler.runAsync("format.batch", () => projectFormatter.formatBatch!(writtenPaths));
-    }
-    if (onAfterWrite) {
-      await profiler.runAsync("files.afterWrite", async () => {
-        await onAfterWrite(writtenPaths);
-      });
-    }
+  if (writtenPaths.length > 0 && onAfterWrite) {
+    await profiler.runAsync("files.afterWrite", async () => {
+      await onAfterWrite(writtenPaths);
+    });
   }
 
   const moduleDirs = new Set(
@@ -533,7 +513,6 @@ export async function generateFromRobodev({
   if (cache) {
     const cacheKey = IncrementalCache.key([
       "robodev-direct",
-      formatterId,
       JSON.stringify(resolvedConfig),
       ...filesData.map((f) => `${f.fileName}:${f.content.length}`),
     ]);

@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateConfig {
     #[serde(default)]
@@ -11,7 +11,7 @@ pub struct GenerateConfig {
     pub namespace_suffix: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InfiniteQueryResponseParamNames {
     #[serde(default = "default_page")]
@@ -36,7 +36,7 @@ impl Default for InfiniteQueryResponseParamNames {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InfiniteQueryParamNames {
     #[serde(default = "default_page")]
@@ -55,7 +55,7 @@ impl Default for InfiniteQueryParamNames {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateOptions {
     #[serde(default)]
@@ -108,14 +108,14 @@ pub struct GenerateOptions {
     pub enum_suffix: String,
     #[serde(default)]
     pub base_url: String,
-    #[serde(default)]
+    #[serde(default = "default_output")]
     pub output: String,
-    #[serde(default)]
+    #[serde(default = "default_ts_path")]
     pub ts_path: String,
-    #[serde(default)]
+    #[serde(default = "default_import_path")]
     pub import_path: String,
-    #[serde(default)]
-    pub configs: HashMap<String, GenerateConfig>,
+    #[serde(default = "default_configs")]
+    pub configs: BTreeMap<String, GenerateConfig>,
     #[serde(default)]
     pub rest_client_import_path: String,
     #[serde(default = "default_rest_client")]
@@ -148,7 +148,7 @@ pub struct GenerateOptions {
     pub mutation_effects: bool,
     #[serde(default)]
     pub mutation_default_on_error: bool,
-    #[serde(default)]
+    #[serde(default = "default_query_import_path")]
     pub query_types_import_path: String,
     #[serde(default = "default_query_import_path")]
     pub mutation_effects_import_path: String,
@@ -202,8 +202,69 @@ fn default_query_import_path() -> String {
 fn default_acl_import_path() -> String {
     "@povio/openapi-codegen-cli/acl".into()
 }
+fn default_output() -> String {
+    "output".into()
+}
+fn default_ts_path() -> String {
+    "@/data".into()
+}
+fn default_import_path() -> String {
+    "ts".into()
+}
+fn default_configs() -> BTreeMap<String, GenerateConfig> {
+    BTreeMap::from([
+        (
+            "models".into(),
+            GenerateConfig {
+                output_file_name_suffix: "models".into(),
+                namespace_suffix: "Models".into(),
+            },
+        ),
+        (
+            "endpoints".into(),
+            GenerateConfig {
+                output_file_name_suffix: "api".into(),
+                namespace_suffix: "Api".into(),
+            },
+        ),
+        (
+            "queries".into(),
+            GenerateConfig {
+                output_file_name_suffix: "queries".into(),
+                namespace_suffix: "Queries".into(),
+            },
+        ),
+        (
+            "acl".into(),
+            GenerateConfig {
+                output_file_name_suffix: "acl".into(),
+                namespace_suffix: "Acl".into(),
+            },
+        ),
+    ])
+}
 fn default_zod_import_path() -> String {
     "@povio/openapi-codegen-cli/zod".into()
+}
+
+impl GenerateOptions {
+    pub fn normalize_and_validate(&mut self) -> Result<(), String> {
+        if self.models_in_common && self.models_in_modules {
+            return Err("modelsInCommon and modelsInModules cannot both be enabled".into());
+        }
+        if self.lazy_schemas && !self.ts_namespaces {
+            return Err("lazySchemas requires tsNamespaces".into());
+        }
+        self.check_acl = self.acl && self.check_acl;
+        let mut seen = std::collections::HashSet::new();
+        self.workspace_context = self
+            .workspace_context
+            .iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+            .collect();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

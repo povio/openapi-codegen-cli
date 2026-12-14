@@ -128,12 +128,6 @@ class GenerateOptions implements GenerateParams {
   @CliOption({ envAlias: "axiosRequestConfig", type: "boolean" })
   axiosRequestConfig?: boolean;
 
-  @CliOption({ envAlias: "format", type: "boolean" })
-  format?: boolean;
-
-  @CliOption({ envAlias: "formatter", choices: ["auto", "oxfmt", "bun"] })
-  formatter?: "auto" | "oxfmt" | "bun";
-
   @CliOption({ envAlias: "verbose", default: false, type: "boolean" })
   verbose?: boolean;
 

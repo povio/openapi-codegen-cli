@@ -8,19 +8,28 @@ import { RestInterceptor } from "./rest-interceptor";
 export class RestClient implements IRestClient {
   private readonly client: AxiosInstance;
   private readonly errorHandler: ErrorRethrower;
+  private readonly captureRequestStack: boolean;
+  private readonly validateResponse: boolean;
 
   constructor({
     config,
     interceptors,
     errorHandler,
+    captureRequestStack,
+    validateResponse = true,
   }: {
     config?: CreateAxiosDefaults;
     // Attached with no arguments, so each must take none.
     interceptors?: RestInterceptor<[]>[];
     errorHandler?: ErrorRethrower;
+    captureRequestStack?: boolean;
+    validateResponse?: boolean;
   } = {}) {
     this.client = axios.create(config);
     this.errorHandler = errorHandler ?? SharedErrorHandler;
+    const nodeEnv = (globalThis as { process?: { env?: { NODE_ENV?: string } } }).process?.env?.NODE_ENV;
+    this.captureRequestStack = captureRequestStack ?? nodeEnv !== "production";
+    this.validateResponse = validateResponse;
     this.attachInterceptors(interceptors);
   }
 
@@ -86,34 +95,43 @@ export class RestClient implements IRestClient {
     requestInfo: RequestInfo<ZOutput, ECodes>,
     requestConfig: AxiosRequestConfig & RequestConfig<IsRawRes>,
   ): Promise<Response<ZOutput, IsRawRes>> {
-    const errorStack = new Error().stack;
+    const errorStack = this.captureRequestStack ? new Error().stack : undefined;
 
     try {
-      const { rawResponse, allowInvalidResponseData, ...config } = requestConfig;
+      const { rawResponse, allowInvalidResponseData, validateResponse, ...config } = requestConfig;
 
       const res = await this.client(config);
 
       // Axios may expose 204 No Content responses as an empty string.
       // Normalize to undefined before schema validation.
       const responseData = res.status === 204 && res.data === "" ? undefined : res.data;
-      const parseResult = requestInfo.resSchema.safeParse(responseData);
+      const shouldValidate = validateResponse ?? this.validateResponse;
       let resData: ZOutput;
-      if (parseResult.success) {
-        resData = parseResult.data;
-      } else if (allowInvalidResponseData && config.method === "get") {
-        parseResult.error.name = "BE Response schema mismatch - ZodError";
-        parseResult.error.stack = [parseResult.error.stack, ...(errorStack?.split("\n").slice(2) ?? [])].join("\n");
-        console.error(parseResult.error);
-        resData = res.data as ZOutput;
+      if (!shouldValidate) {
+        resData = responseData as ZOutput;
       } else {
-        throw parseResult.error;
+        const parseResult = requestInfo.resSchema.safeParse(responseData);
+        if (parseResult.success) {
+          resData = parseResult.data;
+        } else if (allowInvalidResponseData && config.method === "get") {
+          parseResult.error.name = "BE Response schema mismatch - ZodError";
+          if (errorStack) {
+            parseResult.error.stack = [parseResult.error.stack, ...errorStack.split("\n").slice(2)].join("\n");
+          }
+          console.error(parseResult.error);
+          resData = res.data as ZOutput;
+        } else {
+          throw parseResult.error;
+        }
       }
 
       return (rawResponse ? { ...res, data: resData } : resData) as Response<ZOutput, IsRawRes>;
     } catch (error) {
       if (error instanceof z.ZodError) {
         error.name = "BE Response schema mismatch - ZodError";
-        error.stack = [error.stack, ...(errorStack?.split("\n").slice(2) ?? [])].join("\n");
+        if (errorStack) {
+          error.stack = [error.stack, ...errorStack.split("\n").slice(2)].join("\n");
+        }
       }
       const errorHandler = requestInfo.errorHandler ?? this.errorHandler;
       errorHandler.rethrowError(error);

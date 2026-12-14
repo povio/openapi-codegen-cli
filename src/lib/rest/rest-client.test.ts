@@ -70,4 +70,23 @@ describe("RestClient allowInvalidResponseData", () => {
     ).rejects.toThrow();
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
+
+  it("skips response schema parsing when validateResponse is false on client or request", async () => {
+    const schema = z.object({ id: z.string() });
+    const safeParseSpy = vi.spyOn(schema, "safeParse");
+    clientMock.mockResolvedValue({ data: { id: 123 } });
+
+    const clientNoValidate = new RestClient({ validateResponse: false, captureRequestStack: false });
+    await expect(clientNoValidate.get({ resSchema: schema }, "/items/1")).resolves.toEqual({ id: 123 });
+    expect(safeParseSpy).not.toHaveBeenCalled();
+
+    const defaultClient = new RestClient({ captureRequestStack: false });
+    await expect(defaultClient.get({ resSchema: schema }, "/items/1", { validateResponse: false })).resolves.toEqual({
+      id: 123,
+    });
+    expect(safeParseSpy).not.toHaveBeenCalled();
+
+    await expect(defaultClient.get({ resSchema: schema }, "/items/1", { validateResponse: true })).rejects.toThrow();
+    expect(safeParseSpy).toHaveBeenCalledOnce();
+  });
 });

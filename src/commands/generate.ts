@@ -1,4 +1,3 @@
-import { exec } from "child_process";
 import fs from "fs";
 import path from "path";
 import { runGenerate } from "@/generators/run/generate.runner";
@@ -13,7 +12,6 @@ export type GenerateParams = {
   excludeTags?: string;
   inlineEndpointsExcludeModules?: string;
   workspaceContext?: string;
-  prettier?: boolean;
   verbose?: boolean;
   /** Keep running and regenerate whenever the input spec or the config file changes. */
   watch?: boolean;
@@ -24,8 +22,6 @@ export type GenerateParams = {
     | "output"
     | "clearOutput"
     | "incremental"
-    | "format"
-    | "formatter"
     | "tsNamespaces"
     | "tsPath"
     | "splitByTags"
@@ -50,17 +46,16 @@ export type GenerateParams = {
   >
 >;
 
-export async function generate({ prettier, verbose, watch, config: configParam, ...params }: GenerateParams) {
-  const config = await generateOnce({ prettier, verbose, config: configParam, ...params });
+export async function generate({ verbose, watch, config: configParam, ...params }: GenerateParams) {
+  const config = await generateOnce({ verbose, config: configParam, ...params });
   if (watch) {
     await watchAndGenerate(config.input, configParam, () =>
-      generateOnce({ prettier, verbose: true, quiet: !verbose, config: configParam, ...params }),
+      generateOnce({ verbose: true, quiet: !verbose, config: configParam, ...params }),
     );
   }
 }
 
 async function generateOnce({
-  prettier,
   verbose,
   quiet = false,
   config: configParam,
@@ -91,9 +86,6 @@ async function generateOnce({
     }
   }
 
-  if (prettier) {
-    execPrettier({ output: config.output, verbose });
-  }
   return config;
 }
 
@@ -175,20 +167,4 @@ async function watchAndGenerate(input: string, configParam: string | undefined, 
   }
   logInfo(`Watching ${watched.map((file) => path.relative(process.cwd(), file) || file).join(", ")} for changes...`);
   await new Promise<never>(() => {});
-}
-
-function execPrettier({ output, verbose }: Pick<GenerateParams, "output" | "verbose">) {
-  if (verbose) {
-    logInfo("Running Prettier...");
-  }
-  const ignorePathArg = process.env.NODE_ENV === "production" ? "" : "--ignore-path .prettierignore";
-  exec(`prettier --write ${output} ${ignorePathArg}`, (error) => {
-    if (verbose) {
-      if (error) {
-        logError(error, "Prettier error");
-      } else {
-        logSuccess("Prettier finished.");
-      }
-    }
-  });
 }

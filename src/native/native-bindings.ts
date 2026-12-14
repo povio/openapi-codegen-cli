@@ -93,12 +93,6 @@ export function hasNativeBindings() {
   }
 }
 
-export function shouldUseNativeCodegen() {
-  if (process.env.OPENAPI_CODEGEN_NATIVE === "0") return false;
-  if (process.env.OPENAPI_CODEGEN_NATIVE === "1") return true;
-  return hasNativeBindings();
-}
-
 export function getNativeBindings(): NativeBindings {
   if (!bindings) {
     const require = createRequire(import.meta.url);

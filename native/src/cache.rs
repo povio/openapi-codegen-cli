@@ -1,5 +1,6 @@
 //! Bounded successful results shared by active addon environments. No disk cache.
 use crate::json::Value;
+#[cfg(feature = "napi-bindings")]
 use napi::{Env, Result};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -88,12 +89,23 @@ impl Cache {
 // estimated retained-memory budget, not a bound on allocator/process RSS.
 fn weight(value: &Value) -> usize {
     std::mem::size_of::<Value>().saturating_add(match value {
-        Value::String(s) => s.capacity(),
+        Value::String(s) => {
+            if s.is_heap_allocated() {
+                s.capacity()
+            } else {
+                0
+            }
+        }
         Value::Array(values) => values
             .iter()
             .fold(0usize, |n, v| n.saturating_add(weight(v))),
         Value::Object(values) => values.iter().fold(0usize, |n, (k, v)| {
-            n.saturating_add(k.capacity())
+            let key_bytes = if k.is_heap_allocated() {
+                k.capacity()
+            } else {
+                0
+            };
+            n.saturating_add(key_bytes)
                 .saturating_add(96)
                 .saturating_add(weight(v))
         }),
@@ -101,6 +113,7 @@ fn weight(value: &Value) -> usize {
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 pub fn register_environment(env: Env) -> Result<()> {
     CACHE.lock().unwrap().environments += 1;
     if let Err(error) = env.add_env_cleanup_hook((), |_| CACHE.lock().unwrap().release()) {

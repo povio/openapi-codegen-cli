@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -6,28 +6,13 @@ import path from "node:path";
 import { parse } from "yaml";
 
 import { resolveConfig } from "@/generators/core/resolveConfig";
-import { generateCodeFromOpenAPIDoc } from "@/generators/generateCodeFromOpenAPIDoc";
 import { GenerateOptions } from "@/generators/types/options";
-import {
-  callLazySchemaReferences,
-  getCircularSchemaDeclaration,
-  getCodeSchemaReferences,
-  isZodObjectCode,
-  stripModelNamespaceReferences,
-} from "@/generators/utils/generate/generate.lazy.utils";
 import { generateFilesFromNativeOpenAPI } from "./generateFilesFromNativeOpenAPI";
-import { getNativeBindings } from "./native-bindings";
 
 const TSRS = path.join(process.cwd(), "node_modules/.bin/tsrs");
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllEnvs();
-});
-
-// Generates models with both renderers, requires identical output, then typechecks the generated
-// models with `tsrs` and runs `check` (TypeScript importing from `./<tag>/<tag>.models`) with Bun.
-// With `splitByTags: false` the native side is the hybrid route (native extraction, TS rendering).
+// Generates models with Rust native renderer, typechecks them with `tsrs`, and runs `check`
+// (TypeScript importing from `./<tag>/<tag>.models`) with Bun.
 async function verifyGeneratedModels(source: string, fileConfig: Partial<GenerateOptions>, check: string) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "model-regressions-"));
   try {
@@ -43,30 +28,10 @@ async function verifyGeneratedModels(source: string, fileConfig: Partial<Generat
       params: {},
     });
     const document = source.trimStart().startsWith("{") ? JSON.parse(source) : parse(source);
-    const models = (files: { fileName: string; content: string }[]) =>
-      Object.fromEntries(files.filter((f) => f.fileName.endsWith(".models.ts")).map((f) => [f.fileName, f.content]));
-    const expected = models(generateCodeFromOpenAPIDoc(document, options));
-    const nativeSource = JSON.stringify(document);
-    let native: { fileName: string; content: string }[] | undefined;
-    if (options.splitByTags) {
-      native = generateFilesFromNativeOpenAPI(nativeSource, false, options);
-      expect(native).toBeDefined();
-    } else {
-      // Unsplit output is not rendered fully natively: the production route renders the natively
-      // extracted data with the TypeScript generators (hybrid rendering, with the native resolver).
-      vi.stubEnv("OPENAPI_CODEGEN_NATIVE", "1");
-      vi.stubEnv("OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE", "0");
-      expect(generateFilesFromNativeOpenAPI(nativeSource, false, options)).toBeUndefined();
-      const compileData = vi.spyOn(getNativeBindings(), "compileData");
-      native = generateCodeFromOpenAPIDoc(JSON.parse(nativeSource), options, undefined, {
-        source: nativeSource,
-        yaml: false,
-      });
-      expect(compileData).toHaveBeenCalled();
-      compileData.mockRestore();
-      vi.unstubAllEnvs();
-    }
-    expect(models(native!)).toEqual(expected);
+    const native = generateFilesFromNativeOpenAPI(JSON.stringify(document), false, options);
+    const expected = Object.fromEntries(
+      native.filter((f) => f.fileName.endsWith(".models.ts")).map((f) => [f.fileName, f.content]),
+    );
 
     await symlink(path.join(process.cwd(), "node_modules"), path.join(directory, "node_modules"), "dir");
     for (const [fileName, content] of Object.entries(expected)) {
@@ -106,57 +71,6 @@ async function verifyGeneratedModels(source: string, fileConfig: Partial<Generat
     await rm(directory, { recursive: true, force: true });
   }
 }
-
-// Mirrors the `model_code_tests` unit tests in native/src/render.rs.
-describe("generated model code scanning", () => {
-  test("strips namespace references but not literals", () => {
-    const code =
-      String.raw`z.object({ a: CommonModels.PetSchema, b: z.enum(["ExamplesModels.ExampleSchema", 'CommonModels.x']), c: z.string().regex(/^CommonModels\.x$/).default(` +
-      "`CommonModels.y`" +
-      String.raw`), CommonModels: z.string(), d: z.lazy(() => PetsModels.PetSchema.nullable()) })`;
-    expect(stripModelNamespaceReferences(code, "Models")).toBe(
-      String.raw`z.object({ a: PetSchema, b: z.enum(["ExamplesModels.ExampleSchema", 'CommonModels.x']), c: z.string().regex(/^CommonModels\.x$/).default(` +
-        "`CommonModels.y`" +
-        String.raw`), CommonModels: z.string(), d: z.lazy(() => PetSchema.nullable()) })`,
-    );
-  });
-
-  test("collects qualified and bare schema references", () => {
-    const code = `z.object({ PetSchema: CommonModels.StatusEnumSchema, b: TagSchema, c: z.enum(["OwnerSchema"]), d: CommonModels.StatusEnumSchema })`;
-    expect(
-      getCodeSchemaReferences(code, new Set(["PetSchema", "StatusEnumSchema", "TagSchema", "OwnerSchema"])),
-    ).toEqual(["StatusEnumSchema", "TagSchema"]);
-  });
-
-  test("detects object schema code", () => {
-    expect(isZodObjectCode("z.object({ a: z.string() })")).toBe(true);
-    expect(isZodObjectCode(String.raw`z.object({ a: z.string().regex(/\)/) }).partial().catchall(z.string())`)).toBe(
-      true,
-    );
-    expect(isZodObjectCode("z.object({ a: z.string() }).readonly()")).toBe(false);
-    expect(isZodObjectCode("z.object({}).nullable()")).toBe(false);
-    expect(isZodObjectCode("z.union([z.object({}), z.string()])")).toBe(false);
-    expect(isZodObjectCode("z.object({}).or(z.string())")).toBe(false);
-    expect(getCircularSchemaDeclaration("z.union([z.string(), z.array(ExampleSchema)])", "Example")).toEqual({
-      typeAnnotation: "z.ZodType<Example>",
-      code: "z.lazy(() => z.union([z.string(), z.array(ExampleSchema)]))",
-    });
-    const readonlyObject = "z.object({ next: z.lazy(() => ExampleSchema) }).partial().readonly()";
-    expect(getCircularSchemaDeclaration(readonlyObject, "Example")).toEqual({
-      typeAnnotation: "z.ZodReadonly<z.ZodObject<z.ZodRawShape>> & z.ZodType<Example>",
-      code: readonlyObject,
-    });
-  });
-
-  test("spread references are not member accesses", () => {
-    expect(callLazySchemaReferences("z.object({ ...PetSchema.shape, a: x.PetSchema })", new Set(["PetSchema"]))).toBe(
-      "z.object({ ...PetSchema().shape, a: x.PetSchema })",
-    );
-    expect(stripModelNamespaceReferences("z.object({ ...CommonModels.PetSchema.unwrap().shape })", "Models")).toBe(
-      "z.object({ ...PetSchema.unwrap().shape })",
-    );
-  });
-});
 
 const assert = `const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };`;
 

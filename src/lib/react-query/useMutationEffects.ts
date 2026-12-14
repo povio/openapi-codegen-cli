@@ -18,6 +18,12 @@ export interface UseMutationEffectsProps<TQueryModule extends QueryModule = Quer
   currentModule: TQueryModule;
 }
 
+const isQueryKeyEqual = (keyA: QueryKey, keyB: QueryKey) =>
+  keyA.length === keyB.length && keyA.every((item, index) => item === keyB[index]);
+
+const isQueryKeyPrefix = (queryKey: QueryKey, prefixKey: QueryKey) =>
+  prefixKey.length <= queryKey.length && prefixKey.every((item, index) => item === queryKey[index]);
+
 export function useMutationEffects<TQueryModule extends QueryModule = QueryModule>({
   currentModule,
 }: UseMutationEffectsProps<TQueryModule>) {
@@ -39,11 +45,8 @@ export function useMutationEffects<TQueryModule extends QueryModule = QueryModul
       const { invalidateCurrentModule, invalidationMap, invalidateModules, invalidateKeys, preferUpdate } = options;
       const shouldUpdate = preferUpdate ?? config.preferUpdate ?? false;
       const shouldInvalidateCurrentModule = invalidateCurrentModule ?? config.invalidateCurrentModule ?? true;
+      const invalidateModulesSet = invalidateModules ? new Set(invalidateModules) : undefined;
 
-      const isQueryKeyEqual = (keyA: QueryKey, keyB: QueryKey) =>
-        keyA.length === keyB.length && keyA.every((item, index) => item === keyB[index]);
-      const isQueryKeyPrefix = (queryKey: QueryKey, prefixKey: QueryKey) =>
-        prefixKey.length <= queryKey.length && prefixKey.every((item, index) => item === queryKey[index]);
       // Callbacks are typed per module; here the module is only known at runtime.
       const invalidate: InvalidationMapFunc | undefined =
         invalidationMap?.[currentModule] ?? config.invalidationMap?.[currentModule];
@@ -56,7 +59,7 @@ export function useMutationEffects<TQueryModule extends QueryModule = QueryModul
         }
 
         const isCurrentModule = shouldInvalidateCurrentModule && queryKey[0] === currentModule;
-        const isInvalidateModule = !!invalidateModules && invalidateModules.some((module) => queryKey[0] === module);
+        const isInvalidateModule = !!invalidateModulesSet && invalidateModulesSet.has(queryKey[0] as TQueryModule);
         const isInvalidateKey = !!invalidateKeys && invalidateKeys.some((key) => isQueryKeyPrefix(queryKey, key));
         const isMappedKey =
           !!mappedInvalidationKeys && mappedInvalidationKeys.some((key) => isQueryKeyPrefix(queryKey, key));

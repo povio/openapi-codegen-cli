@@ -10,8 +10,6 @@ export const DEFAULT_GENERATE_OPTIONS: GenerateOptions = {
   output: "output",
   clearOutput: false,
   incremental: true,
-  format: true,
-  formatter: "auto",
   splitByTags: true,
   defaultTag: "Common",
   includeTags: [],

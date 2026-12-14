@@ -183,6 +183,7 @@ impl Drop for RenderLease<'_> {
     }
 }
 
+#[cfg(feature = "napi-bindings")]
 pub(crate) fn register_environment(env: napi::Env) -> napi::Result<()> {
     RENDER_POOL.register_environment();
     if let Err(error) = env.add_env_cleanup_hook((), |_| RENDER_POOL.release_environment()) {

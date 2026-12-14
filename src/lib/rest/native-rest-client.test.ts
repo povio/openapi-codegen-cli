@@ -202,4 +202,36 @@ describe("NativeRestClient", () => {
     expect(headers.get("content-type")).toBe("text/plain");
     expect(headers.has("x-missing")).toBe(false);
   });
+
+  it("skips response schema parsing when validateResponse is false on client or request", async () => {
+    const schema = z.object({ id: z.string() });
+    const safeParseSpy = vi.spyOn(schema, "safeParse");
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ id: 123 }), { status: 200, headers: { "content-type": "application/json" } }),
+        ),
+      );
+
+    const clientNoValidate = new NativeRestClient({
+      config: { baseURL: "https://api.example.com", fetch: fetchMock },
+      validateResponse: false,
+      captureRequestStack: false,
+    });
+    await expect(clientNoValidate.get({ resSchema: schema }, "/items/1")).resolves.toEqual({ id: 123 });
+    expect(safeParseSpy).not.toHaveBeenCalled();
+
+    const defaultClient = new NativeRestClient({
+      config: { baseURL: "https://api.example.com", fetch: fetchMock },
+      captureRequestStack: false,
+    });
+    await expect(defaultClient.get({ resSchema: schema }, "/items/1", { validateResponse: false })).resolves.toEqual({
+      id: 123,
+    });
+    expect(safeParseSpy).not.toHaveBeenCalled();
+
+    await expect(defaultClient.get({ resSchema: schema }, "/items/1", { validateResponse: true })).rejects.toThrow();
+    expect(safeParseSpy).toHaveBeenCalledOnce();
+  });
 });

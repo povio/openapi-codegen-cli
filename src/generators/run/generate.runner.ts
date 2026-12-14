@@ -3,13 +3,11 @@ import path from "path";
 import { OpenAPIV3 } from "openapi-types";
 
 import { type ConfigParams, resolveConfig } from "@/generators/core/resolveConfig";
-import { GenerateAfterWriteHook, GenerateFileFormatter } from "@/generators/types/generate";
+import { GenerateAfterWriteHook } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";
-import { removeStaleGeneratedFiles, writeGenerateFileData } from "@/generators/utils/file.utils";
+import { removeStaleGeneratedFiles } from "@/generators/utils/file.utils";
 import { Profiler } from "@/helpers/profile.helper";
 import { IncrementalCache } from "@/generators/run/incremental-cache";
-import { findProjectFormatter } from "@/generators/run/oxfmt-formatter";
-import { shouldUseNativeCodegen } from "@/native/native-bindings";
 import { generateNativeOutputFiles } from "@/native/generateFilesFromNativeOpenAPI";
 
 type GenerateStats = {
@@ -21,55 +19,41 @@ export async function runGenerate({
   fileConfig,
   params,
   openApiDoc: providedOpenApiDoc,
-  formatGeneratedFile,
   onAfterWrite,
   profiler = new Profiler(process.env.OPENAPI_CODEGEN_PROFILE === "1"),
 }: {
   fileConfig?: Partial<GenerateOptions> | null;
   params?: ConfigParams;
   openApiDoc?: OpenAPIV3.Document;
-  formatGeneratedFile?: GenerateFileFormatter;
   onAfterWrite?: GenerateAfterWriteHook;
   profiler?: Profiler;
 }) {
   const config = profiler.runSync("config.resolve", () => resolveConfig({ fileConfig, params: params ?? {} }));
-  const useNative = shouldUseNativeCodegen();
-  let nativeInput: { source: string; yaml: boolean; document?: OpenAPIV3.Document };
+
+  let nativeInput: { source: string; yaml: boolean };
   if (providedOpenApiDoc) {
     nativeInput = {
       source: profiler.runSync("openapi.serialize", () => JSON.stringify(providedOpenApiDoc)),
       yaml: false,
-      document: providedOpenApiDoc,
     };
   } else {
     const isJson = path.extname(new URL(config.input, "file://").pathname).toLowerCase() === ".json";
-    const useRawNativeInput = useNative && (isJson || typeof Bun === "undefined");
-    nativeInput = useRawNativeInput
-      ? await getRawOpenApiSource(config.input, profiler)
-      : await getOpenApiSource(config.input, profiler);
-    if (useNative && !useRawNativeInput) {
-      const document = "document" in nativeInput ? nativeInput.document : undefined;
+    const useRawNativeInput = isJson || typeof Bun === "undefined";
+    if (useRawNativeInput) {
+      nativeInput = await getRawOpenApiSource(config.input, profiler);
+    } else {
+      const parsed = await getOpenApiSource(config.input, profiler);
       nativeInput = {
-        ...nativeInput,
-        source: profiler.runSync("openapi.serialize", () => JSON.stringify(document)),
+        source: profiler.runSync("openapi.serialize", () => JSON.stringify(parsed.document)),
         yaml: false,
       };
     }
   }
-  const openApiDoc =
-    "document" in nativeInput && nativeInput.document ? nativeInput.document : ({} as OpenAPIV3.Document);
   const outputExists = fs.existsSync(config.output);
-  // A plugin's own formatter wins; otherwise format like the project's oxfmt / `bun fmt`.
-  const projectFormatter =
-    !formatGeneratedFile && config.format
-      ? profiler.runSync("format.find", () => findProjectFormatter(config.output, config.formatter))
-      : undefined;
-  const hasPerFileFormatter = Boolean(formatGeneratedFile || projectFormatter?.load);
-  const formatterId = formatGeneratedFile ? "custom" : (projectFormatter?.fingerprint ?? "");
-  const cache = config.incremental ? new IncrementalCache(config.output, formatterId) : undefined;
+  const cache = config.incremental ? new IncrementalCache(config.output) : undefined;
   const cacheKey = cache
     ? profiler.runSync("incremental.key", () =>
-        IncrementalCache.key([useNative ? "native" : "js", formatterId, JSON.stringify(config), nativeInput.source]),
+        IncrementalCache.key(["native", JSON.stringify(config), nativeInput.source]),
       )
     : "";
   const unchangedStats = cache?.unchangedStats(cacheKey);
@@ -77,89 +61,33 @@ export async function runGenerate({
     return { skipped: true, config, stats: unchangedStats };
   }
 
-  const loadFormatter = async () =>
-    formatGeneratedFile ??
-    (projectFormatter?.load ? await profiler.runAsync("format.load", () => projectFormatter.load!()) : undefined);
-
-  if (useNative) {
-    // Rendered files stay native: only names, hashes and files left to format come back.
-    const native = profiler.runSync("generate.total", () =>
-      generateNativeOutputFiles(nativeInput.source, nativeInput.yaml, config, {
-        previous: cache?.previousHashes() ?? null,
-        salt: formatterId,
-        write: !hasPerFileFormatter,
-        skipExistingCheck: !outputExists,
-        useCache: !cache,
-      }),
-    );
-    if (native) {
-      const generated = native.names.map((fileName) => ({ fileName }));
-      if (config.clearOutput) {
-        profiler.runSync("files.removeStaleGenerated", () => {
-          removeStaleGeneratedFiles({ output: config.output, filesData: generated, options: config });
-        });
-      }
-      let writtenPaths = native.writtenPaths;
-      if (native.changed.length > 0) {
-        const formatter = await loadFormatter();
-        writtenPaths = await profiler.runAsync("files.write", async () =>
-          writeGenerateFileData(native.changed, {
-            formatGeneratedFile: formatter,
-            skipExistingCheck: !outputExists,
-          }),
-        );
-      }
-      if (writtenPaths.length > 0) {
-        if (projectFormatter?.formatBatch) {
-          await profiler.runAsync("format.batch", () => projectFormatter.formatBatch!(writtenPaths));
-        }
-        if (onAfterWrite) {
-          await profiler.runAsync("files.afterWrite", async () => {
-            await onAfterWrite(writtenPaths);
-          });
-        }
-      }
-      const stats = getGenerateStats(generated, config);
-      cache?.saveHashes(
-        cacheKey,
-        native.names.map((fileName, index) => [fileName, native.hashes[index]]),
-        stats,
-      );
-      return { skipped: false, config, stats };
-    }
-  }
-
-  const { generateCodeFromOpenAPIDoc } = await import("@/generators/generateCodeFromOpenAPIDoc");
-  const filesData = await profiler.runAsync("generate.total", async () =>
-    generateCodeFromOpenAPIDoc(openApiDoc, config, profiler, {
-      source: nativeInput.source,
-      yaml: nativeInput.yaml,
+  // Rendered files stay native: only names, hashes and written paths come back.
+  const native = profiler.runSync("generate.total", () =>
+    generateNativeOutputFiles(nativeInput.source, nativeInput.yaml, config, {
+      previous: cache?.previousHashes() ?? null,
+      salt: "",
+      write: true,
+      skipExistingCheck: !outputExists,
+      useCache: !cache,
     }),
   );
+  const generated = native.names.map((fileName) => ({ fileName }));
   if (config.clearOutput) {
     profiler.runSync("files.removeStaleGenerated", () => {
-      removeStaleGeneratedFiles({ output: config.output, filesData, options: config });
+      removeStaleGeneratedFiles({ output: config.output, filesData: generated, options: config });
     });
   }
-  // Leave files alone whose generated content is unchanged, even if a formatter rewrote them since.
-  const changedFiles = cache ? profiler.runSync("incremental.diff", () => cache.changedFiles(filesData)) : filesData;
-  const formatter = changedFiles.length > 0 ? await loadFormatter() : formatGeneratedFile;
-  const writtenPaths = await profiler.runAsync("files.write", async () =>
-    writeGenerateFileData(changedFiles, { formatGeneratedFile: formatter, skipExistingCheck: !outputExists }),
-  );
-  if (writtenPaths.length > 0) {
-    if (projectFormatter?.formatBatch) {
-      await profiler.runAsync("format.batch", () => projectFormatter.formatBatch!(writtenPaths));
-    }
-    if (onAfterWrite) {
-      await profiler.runAsync("files.afterWrite", async () => {
-        await onAfterWrite(writtenPaths);
-      });
-    }
+  if (native.writtenPaths.length > 0 && onAfterWrite) {
+    await profiler.runAsync("files.afterWrite", async () => {
+      await onAfterWrite(native.writtenPaths);
+    });
   }
-  const stats = getGenerateStats(filesData, config);
-  cache?.save(cacheKey, filesData, stats);
-
+  const stats = getGenerateStats(generated, config);
+  cache?.saveHashes(
+    cacheKey,
+    native.names.map((fileName, index) => [fileName, native.hashes[index]]),
+    stats,
+  );
   return { skipped: false, config, stats };
 }
 

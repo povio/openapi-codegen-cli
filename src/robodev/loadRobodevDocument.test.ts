@@ -149,43 +149,35 @@ describe("Robodev SDK direct adapter", () => {
     expect((delOp.responses as Record<string, unknown>)["204"]).toBeDefined();
   });
 
-  test.each(["js", "native"])("generateFromRobodev emits models, api, queries, and acl (%s)", async (renderer) => {
-    const previousNative = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = renderer === "native" ? "1" : "0";
-    try {
-      const result = await generateFromRobodev({
-        robodev: {
-          apiDir,
-          schemaModules: [path.join(apiDir, "lib/schemas.ts")],
-        },
-        config: {
-          output,
-          format: false,
-          incremental: false,
-          modelsInCommon: false,
-          modelsInModules: true,
-          acl: true,
-          checkAcl: true,
-          restClient: "native",
-          restClientImportPath: "@test/rest",
-        },
-      });
+  test("generateFromRobodev emits models, api, queries, and acl", async () => {
+    const result = await generateFromRobodev({
+      robodev: {
+        apiDir,
+        schemaModules: [path.join(apiDir, "lib/schemas.ts")],
+      },
+      config: {
+        output,
+        incremental: false,
+        modelsInCommon: false,
+        modelsInModules: true,
+        acl: true,
+        checkAcl: true,
+        restClient: "native",
+        restClientImportPath: "@test/rest",
+      },
+    });
 
-      expect(result.skipped).toBe(false);
-      expect(result.routes).toHaveLength(3);
-      expect(result.stats.generatedFilesCount).toBeGreaterThan(0);
+    expect(result.skipped).toBe(false);
+    expect(result.routes).toHaveLength(3);
+    expect(result.stats.generatedFilesCount).toBeGreaterThan(0);
 
-      const models = await readFile(path.join(output, "clients/clients.models.ts"), "utf8");
-      const api = await readFile(path.join(output, "clients/clients.api.ts"), "utf8");
-      const acl = await readFile(path.join(output, "clients/clients.acl.ts"), "utf8");
+    const models = await readFile(path.join(output, "clients/clients.models.ts"), "utf8");
+    const api = await readFile(path.join(output, "clients/clients.api.ts"), "utf8");
+    const acl = await readFile(path.join(output, "clients/clients.acl.ts"), "utf8");
 
-      expect(models).toContain("ClientDtoSchema");
-      expect(models).toContain("CreateClientBodySchema");
-      expect(api).toContain("/api/clients/");
-      expect(acl).toContain('"Client"');
-    } finally {
-      if (previousNative === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-      else process.env.OPENAPI_CODEGEN_NATIVE = previousNative;
-    }
+    expect(models).toContain("ClientDtoSchema");
+    expect(models).toContain("CreateClientBodySchema");
+    expect(api).toContain("/api/clients/");
+    expect(acl).toContain('"Client"');
   });
 });

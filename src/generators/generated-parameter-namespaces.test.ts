@@ -58,57 +58,42 @@ afterEach(() => {
 });
 
 describe("generated parameter namespaces", () => {
-  test.each(
-    [
-      { inlineEndpoints: false, modelsInCommon: false, modelsInModules: false },
-      { inlineEndpoints: true, modelsInCommon: false, modelsInModules: false },
-      { inlineEndpoints: false, modelsInCommon: true, modelsInModules: false },
-      { inlineEndpoints: true, modelsInCommon: true, modelsInModules: false },
-      { inlineEndpoints: false, modelsInCommon: false, modelsInModules: true },
-      { inlineEndpoints: true, modelsInCommon: false, modelsInModules: true },
-    ].flatMap((layout) => (["js", "native"] as const).map((renderer) => ({ ...layout, renderer }))),
-  )(
-    "typechecks shared enum mutation scopes (inlineEndpoints=$inlineEndpoints, modelsInCommon=$modelsInCommon, modelsInModules=$modelsInModules, renderer=$renderer)",
-    async ({ inlineEndpoints, modelsInCommon, modelsInModules, renderer }) => {
+  test.each([
+    { inlineEndpoints: false, modelsInCommon: false, modelsInModules: false },
+    { inlineEndpoints: true, modelsInCommon: false, modelsInModules: false },
+    { inlineEndpoints: false, modelsInCommon: true, modelsInModules: false },
+    { inlineEndpoints: true, modelsInCommon: true, modelsInModules: false },
+    { inlineEndpoints: false, modelsInCommon: false, modelsInModules: true },
+    { inlineEndpoints: true, modelsInCommon: false, modelsInModules: true },
+  ])(
+    "typechecks shared enum mutation scopes (inlineEndpoints=$inlineEndpoints, modelsInCommon=$modelsInCommon, modelsInModules=$modelsInModules)",
+    async ({ inlineEndpoints, modelsInCommon, modelsInModules }) => {
       const output = await mkdtemp(join(tmpdir(), "parameter-namespaces-"));
       try {
-        vi.stubEnv("OPENAPI_CODEGEN_NATIVE", "1");
-        // Full native renders go through generateFiles, hybrid ones through compileData.
-        const nativeBindings =
-          renderer === "native"
-            ? [vi.spyOn(getNativeBindings(), "compileData"), vi.spyOn(getNativeBindings(), "generateFiles")]
-            : [];
-        const generated = renderParityCase(
-          JSON.stringify(sharedEnumMutationScope),
-          {
-            name: "shared-enum-scope",
-            options: {
-              output,
-              splitByTags: true,
-              modelsInCommon,
-              modelsInModules,
-              treeShakeableNamespaces: false,
-              compileSchemas: false,
-              restClient: "native",
-              restClientImportPath: "",
-              tsNamespaces: true,
-              mutationScope: true,
-              inlineEndpoints,
-              importPath: "relative",
-              acl: false,
-              checkAcl: false,
-              mutationEffects: false,
-            },
+        const generateFiles = vi.spyOn(getNativeBindings(), "generateFiles");
+        const generated = renderParityCase(JSON.stringify(sharedEnumMutationScope), {
+          name: "shared-enum-scope",
+          options: {
+            output,
+            splitByTags: true,
+            modelsInCommon,
+            modelsInModules,
+            treeShakeableNamespaces: false,
+            compileSchemas: false,
+            restClient: "native",
+            restClientImportPath: "",
+            tsNamespaces: true,
+            mutationScope: true,
+            inlineEndpoints,
+            importPath: "relative",
+            acl: false,
+            checkAcl: false,
+            mutationEffects: false,
           },
-          renderer,
-        );
+        });
         const files = generated.files;
-        if (renderer === "native") {
-          expect(nativeBindings.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBeGreaterThan(0);
-          expect(["full-native", "hybrid-native"]).toContain(generated.route);
-        } else {
-          expect(generated.route).toBe("js");
-        }
+        expect(generateFiles).toHaveBeenCalled();
+        expect(generated.route).toBe("full-native");
         const queries = files.filter((file) => file.fileName.endsWith(".queries.ts"));
         expect(queries).toHaveLength(2);
         for (const query of queries) {

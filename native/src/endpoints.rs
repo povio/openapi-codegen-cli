@@ -1,12 +1,16 @@
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 use rayon::prelude::*;
 
-use crate::json::{Map, Number, Value};
+use crate::json::{CompactString, Map, Value};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
     config::GenerateOptions,
+    ir::{
+        AclCondition, DomainError, DomainErrorCode, Endpoint, EndpointAcl, EndpointError,
+        EndpointParam, ParamKind,
+    },
     resolver::{IndexedOperation, Resolver, format_tag},
     zod::{RuntimeTags, ZodCompiler, schema_name},
 };
@@ -26,13 +30,14 @@ struct Context<'a> {
 
 /// What registering references and generated schemas changes, in operation order.
 struct State {
-    generated_schemas: RefCell<Map<String, Value>>,
+    generated_schemas: RefCell<Map>,
     generated_tags: RefCell<HashMap<String, HashSet<String>>>,
-    generated_objects: RefCell<Map<String, Value>>,
-    generated_dependencies: RefCell<Map<String, Value>>,
+    generated_objects: RefCell<Map>,
+    generated_dependencies: RefCell<Map>,
     runtime_tags: RuntimeTags,
     first_tags: RefCell<HashMap<String, String>>,
     registering: RefCell<HashSet<String>>,
+    pending_compiles: RefCell<Option<Vec<(String, String, String)>>>,
 }
 
 /// The state changes extracting an operation makes. [`Apply`] makes them as they happen; a
@@ -115,10 +120,10 @@ impl Effects for Apply<'_, '_> {
 }
 
 pub struct GeneratedEndpointData {
-    pub schemas: Map<String, Value>,
+    pub schemas: Map,
     pub tags: HashMap<String, HashSet<String>>,
-    pub objects: Map<String, Value>,
-    pub dependencies: Map<String, Value>,
+    pub objects: Map,
+    pub dependencies: Map,
     pub first_tags: HashMap<String, String>,
 }
 
@@ -157,17 +162,20 @@ impl<'a> EndpointExtractor<'a> {
                 runtime_tags,
                 first_tags: RefCell::new(HashMap::default()),
                 registering: RefCell::new(HashSet::default()),
+                pending_compiles: RefCell::new(None),
             },
         }
     }
 
-    pub fn extract(&self) -> Result<Vec<Value>, String> {
-        self.extract_with(!self.context.ownership_shapes_code())
+    pub fn extract(&self) -> Result<Vec<Endpoint<'a>>, String> {
+        self.extract_with(true)
     }
 
-    /// Extracts every operation, in parallel when `parallel` (only valid when ownership does not
-    /// shape compiled code) and otherwise one after another.
-    fn extract_with(&self, parallel: bool) -> Result<Vec<Value>, String> {
+    /// Extracts every operation, running in parallel via [`Recorder`] and replaying effects in
+    /// operation order. When `ownership_shapes_code()` is true, runs speculatively in parallel and
+    /// falls back to sequential re-extraction from the first operation whose reference registration
+    /// could change a schema's owning tag relative to `resolver.schema_tags`.
+    fn extract_with(&self, parallel: bool) -> Result<Vec<Endpoint<'a>>, String> {
         let mut name_counts = HashMap::default();
         for operation in &self.context.resolver.operations {
             *name_counts.entry(operation.name.as_str()).or_insert(0usize) += 1;
@@ -187,11 +195,8 @@ impl<'a> EndpointExtractor<'a> {
                 })
                 .collect();
         }
-        // Compiled code does not depend on which tag owns a schema in this layout (see
-        // `ownership_shapes_code`), so operations are independent until their state changes, which
-        // are replayed in operation order: the result matches extracting one after another.
         let context = &self.context;
-        let extracted: Vec<Result<(Value, Vec<Effect>), String>> =
+        let extracted: Vec<Result<(Endpoint<'a>, Vec<Effect>), String>> =
             crate::render_pool::install(|| {
                 operations
                     .par_iter()
@@ -203,13 +208,65 @@ impl<'a> EndpointExtractor<'a> {
                     })
                     .collect()
             })?;
+        let check_drift = self.context.ownership_shapes_code();
+        let first_drift = if check_drift {
+            extracted.iter().position(|result| {
+                result.as_ref().is_ok_and(|(_, effects)| {
+                    effects.iter().any(|effect| match effect {
+                        Effect::Reference(reference, tag) => {
+                            self.context.reference_could_change_owner(reference, tag, true)
+                        }
+                        Effect::Usage(reference, tag) => {
+                            self.context
+                                .reference_could_change_owner(reference, tag, false)
+                        }
+                        _ => false,
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        let defer_compiles = first_drift.is_none()
+            && (check_drift
+                || self.context.options.models_in_common
+                || !self.context.options.ts_namespaces);
+        if defer_compiles {
+            *self.state.pending_compiles.borrow_mut() = Some(Vec::new());
+        }
         let mut endpoints = Vec::with_capacity(extracted.len());
-        for result in extracted {
+        for (index, result) in extracted.into_iter().enumerate() {
             let (endpoint, effects) = result?;
-            for effect in effects {
-                apply.replay(effect)?;
+            if first_drift.is_some_and(|drift_index| index >= drift_index) {
+                endpoints.push(self.context.extract_operation(
+                    &operations[index],
+                    unique(&operations[index]),
+                    &apply,
+                )?);
+            } else {
+                for effect in effects {
+                    apply.replay(effect)?;
+                }
+                endpoints.push(endpoint);
             }
-            endpoints.push(endpoint);
+        }
+        if let Some(pending) = self.state.pending_compiles.borrow_mut().take()
+            && !pending.is_empty()
+        {
+            let context = &self.context;
+            let compiled = crate::render_pool::install(|| {
+                pending
+                    .par_iter()
+                    .map(|(name, reference, tag)| {
+                        let (_, code) = context.compiler.compile_reference_for_tag(reference, tag)?;
+                        Ok((name.as_str(), code))
+                    })
+                    .collect::<Result<Vec<(&str, String)>, String>>()
+            })??;
+            let mut schemas = self.state.generated_schemas.borrow_mut();
+            for (name, code) in compiled {
+                schemas.insert(CompactString::from(name), Value::from(code));
+            }
         }
         Ok(endpoints)
     }
@@ -239,6 +296,59 @@ impl<'a> Context<'a> {
             && options.split_by_tags
             && !options.models_in_common
             && !options.models_in_modules
+    }
+
+    fn ref_would_change_owner(&self, reference: &str, tag: &str) -> bool {
+        if self.compiler.is_extracted_enum_override(reference) {
+            return false;
+        }
+        match self.resolver.schema_tags.get(reference) {
+            None => tag != self.options.default_tag,
+            Some(tags) => tags.len() <= 1 && !tags.contains(tag),
+        }
+    }
+
+    fn reference_could_change_owner(
+        &self,
+        raw_reference: &str,
+        tag: &str,
+        recurse: bool,
+    ) -> bool {
+        let normalized;
+        let reference = if raw_reference.starts_with("#/") {
+            raw_reference
+        } else {
+            normalized = format!(
+                "#/{}",
+                raw_reference.trim_start_matches('#').trim_start_matches('/')
+            );
+            normalized.as_str()
+        };
+        if self.ref_would_change_owner(reference, tag) {
+            return true;
+        }
+        if !recurse {
+            return false;
+        }
+        if let Some(children) = self.resolver.deep_dependencies.get(reference) {
+            return children
+                .iter()
+                .any(|child| self.ref_would_change_owner(child, tag));
+        }
+        if self.resolver.has_component_schema(reference) {
+            return false;
+        }
+        if let Some(actual) = self.resolver.resolve_ref(reference) {
+            let mut refs = Vec::new();
+            let mut seen = HashSet::default();
+            collect_compiled_reference_order(actual, &mut refs, &mut seen);
+            for child in refs {
+                if self.reference_could_change_owner(&child, tag, true) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn generated_dependency_names_from_references(&self, references: &[String]) -> Vec<String> {
@@ -310,73 +420,43 @@ impl<'a> Context<'a> {
         indexed: &IndexedOperation<'a>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Value, String> {
+    ) -> Result<Endpoint<'a>, String> {
         let operation = indexed.operation;
-        let mut endpoint = Map::new();
-        endpoint.insert("method".into(), Value::String(indexed.method.into()));
-        endpoint.insert("path".into(), Value::String(replace_path(indexed.path)));
-        endpoint.insert("operationName".into(), Value::String(indexed.name.clone()));
-        copy_optional_string(operation, &mut endpoint, "description");
-        copy_optional_string(operation, &mut endpoint, "summary");
-        if let Some(tags) = operation.get("tags").and_then(Value::as_array) {
-            endpoint.insert(
-                "tags".into(),
-                Value::Array(
-                    tags.iter()
-                        .filter_map(Value::as_str)
-                        .map(|tag| Value::String(format_tag(tag)))
-                        .collect(),
-                ),
-            );
-        }
-        endpoint.insert(
-            "requestFormat".into(),
-            Value::String("application/json".into()),
-        );
+        let path = replace_path(indexed.path);
+        let tags_array = operation.get("tags").and_then(Value::as_array);
+        let has_tags_field = tags_array.is_some();
+        let tags: Vec<CompactString> = tags_array
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|tag| CompactString::from(format_tag(tag)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut request_format = CompactString::from("application/json");
         let mut parameters = Vec::new();
 
-        if let Some(request_body) = operation.get("requestBody") {
-            if let Some((parameter, format)) =
+        if let Some(request_body) = operation.get("requestBody")
+            && let Some((parameter, format)) =
                 self.body_parameter(request_body, indexed, unique_name, effects)?
-            {
-                parameters.push(parameter);
-                endpoint.insert("requestFormat".into(), Value::String(format));
-            }
+        {
+            parameters.push(parameter);
+            request_format = CompactString::from(format);
         }
         for parameter in self.merged_parameters(indexed) {
             if let Some(parameter) = self.parameter(parameter, indexed, unique_name, effects)? {
                 parameters.push(parameter);
             }
         }
-        add_missing_path_parameters(
-            endpoint
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            &mut parameters,
-        );
-        endpoint.insert("parameters".into(), Value::Array(parameters));
-        endpoint.insert("response".into(), Value::String(String::new()));
-        endpoint.insert("errors".into(), Value::Array(Vec::new()));
-        endpoint.insert("responseStatusCodes".into(), Value::Array(Vec::new()));
-        endpoint.insert(
-            "mediaUpload".into(),
-            Value::Bool(
-                operation
-                    .get("x-media-upload")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-        );
-        endpoint.insert(
-            "mediaDownload".into(),
-            Value::Bool(
-                operation
-                    .get("x-media-download")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-        );
+        add_missing_path_parameters(&path, &mut parameters);
+
+        let mut response_format: Option<CompactString> = None;
+        let mut response_zod = String::new();
+        let mut response_object: Option<&'a Value> = None;
+        let mut response_description: Option<&'a Value> = None;
+        let mut errors = Vec::new();
+        let mut response_status_codes = Vec::new();
 
         if let Some(responses) = operation.get("responses").and_then(Value::as_object) {
             for (status_code, raw_response) in responses {
@@ -384,11 +464,7 @@ impl<'a> Context<'a> {
                 let Some(response_obj) = response.as_object() else {
                     continue;
                 };
-                endpoint
-                    .get_mut("responseStatusCodes")
-                    .and_then(Value::as_array_mut)
-                    .unwrap()
-                    .push(Value::String(status_code.clone()));
+                response_status_codes.push(status_code.clone());
                 let content = response_obj.get("content").and_then(Value::as_object);
                 let matching = content.and_then(|content| {
                     content
@@ -403,9 +479,9 @@ impl<'a> Context<'a> {
                 if let Some((media_type, _)) = matching {
                     let status = status_code.parse::<u16>().ok();
                     if status.is_some_and(is_success)
-                        || (status_code == "default" && !endpoint.contains_key("responseFormat"))
+                        || (status_code == "default" && response_format.is_none())
                     {
-                        endpoint.insert("responseFormat".into(), Value::String(media_type.clone()));
+                        response_format = Some(media_type.clone());
                     }
                 }
                 let schema = matching.and_then(|(_, media)| media.get("schema"));
@@ -445,87 +521,86 @@ impl<'a> Context<'a> {
                             self.generated_dependency_names_from_references(&references),
                         );
                     }
-                    let response_zod = format!("{resolved}{chain}");
+                    let candidate_zod = format!("{resolved}{chain}");
                     let status = status_code.parse::<u16>().ok();
-                    let current_empty = endpoint
-                        .get("response")
-                        .and_then(Value::as_str)
-                        .is_some_and(str::is_empty);
-                    if (status.is_some_and(is_success) || status_code == "default") && current_empty
+                    if (status.is_some_and(is_success) || status_code == "default")
+                        && response_zod.is_empty()
                     {
-                        endpoint.insert("response".into(), Value::String(response_zod));
-                        endpoint.insert("responseObject".into(), response.clone());
-                        if let Some(description) = response_obj.get("description") {
-                            endpoint.insert("responseDescription".into(), description.clone());
-                        }
+                        response_zod = candidate_zod;
+                        response_object = Some(response);
+                        response_description = response_obj.get("description");
                     } else if status_code != "default"
                         && status.is_some_and(|status| !is_success(status))
                     {
-                        let mut error = Map::new();
-                        error.insert("zodSchema".into(), Value::String(response_zod));
-                        error.insert(
-                            "status".into(),
-                            Value::Number(Number::from(status.unwrap())),
-                        );
-                        if let Some(description) = response_obj.get("description") {
-                            error.insert("description".into(), description.clone());
-                        }
                         let mut domain_errors = Vec::new();
                         let mut seen = HashSet::default();
                         self.collect_domain_errors(schema, &mut seen, &mut domain_errors);
-                        if domain_errors.len() == 1 {
-                            error.insert("domainError".into(), domain_errors[0].clone());
-                        }
-                        if !domain_errors.is_empty() {
-                            error.insert("domainErrors".into(), Value::Array(domain_errors));
-                        }
-                        endpoint
-                            .get_mut("errors")
-                            .and_then(Value::as_array_mut)
-                            .unwrap()
-                            .push(Value::Object(error));
+                        let domain_error = if domain_errors.len() == 1 {
+                            Some(domain_errors[0].clone())
+                        } else {
+                            None
+                        };
+                        errors.push(EndpointError {
+                            zod_schema: candidate_zod,
+                            status: status.unwrap(),
+                            description: response_obj.get("description"),
+                            domain_error,
+                            domain_errors,
+                        });
                     }
                 } else if status_code != "default"
-                    && status_code
-                        .parse::<u16>()
-                        .ok()
-                        .is_some_and(|status| !is_success(status))
+                    && let Ok(status) = status_code.parse::<u16>()
+                    && !is_success(status)
                 {
-                    let mut error = Map::new();
-                    error.insert("zodSchema".into(), Value::String("z.void()".into()));
-                    error.insert(
-                        "status".into(),
-                        Value::Number(Number::from(status_code.parse::<u16>().unwrap())),
-                    );
-                    if let Some(description) = response_obj.get("description") {
-                        error.insert("description".into(), description.clone());
-                    }
-                    endpoint
-                        .get_mut("errors")
-                        .and_then(Value::as_array_mut)
-                        .unwrap()
-                        .push(Value::Object(error));
+                    errors.push(EndpointError {
+                        zod_schema: "z.void()".into(),
+                        status,
+                        description: response_obj.get("description"),
+                        domain_error: None,
+                        domain_errors: Vec::new(),
+                    });
                 }
             }
         }
-        if endpoint
-            .get("response")
-            .and_then(Value::as_str)
-            .is_some_and(str::is_empty)
-        {
-            endpoint.insert("response".into(), Value::String("z.void()".into()));
+        if response_zod.is_empty() {
+            response_zod = "z.void()".into();
         }
+        let mut endpoint = Endpoint {
+            method: CompactString::from(indexed.method),
+            path,
+            operation_name: CompactString::from(indexed.name.as_str()),
+            description: operation.get("description"),
+            summary: operation.get("summary"),
+            tags,
+            has_tags_field,
+            request_format,
+            parameters,
+            response_format,
+            response: response_zod,
+            errors,
+            response_status_codes,
+            media_upload: operation
+                .get("x-media-upload")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            media_download: operation
+                .get("x-media-download")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            response_object,
+            response_description,
+            acl: Vec::new(),
+            has_acl: false,
+            cursor_paginated: false,
+        };
         if let Some(acl) = self.endpoint_acl(operation, &endpoint) {
-            endpoint.insert("acl".into(), Value::Array(acl));
+            endpoint.acl = acl;
+            endpoint.has_acl = true;
         }
-        Ok(Value::Object(endpoint))
+        Ok(endpoint)
     }
 
-    fn endpoint_acl(
-        &self,
-        operation: &Map<String, Value>,
-        endpoint: &Map<String, Value>,
-    ) -> Option<Vec<Value>> {
+    fn endpoint_acl(&self, operation: &'a Map, endpoint: &Endpoint<'a>) -> Option<Vec<EndpointAcl<'a>>> {
         let acl = operation.get("x-acl")?.as_array()?;
         if acl.is_empty() {
             return None;
@@ -533,23 +608,40 @@ impl<'a> Context<'a> {
         Some(
             acl.iter()
                 .map(|item| {
-                    let mut output = item.as_object().cloned().unwrap_or_default();
-                    let mut condition_types = Vec::new();
-                    if let Some(conditions) = item.get("conditions").and_then(Value::as_object) {
+                    let raw = item.as_object();
+                    let conditions = raw
+                        .and_then(|obj| obj.get("conditions"))
+                        .and_then(Value::as_object);
+                    let mut conditions_types = Vec::new();
+                    if let Some(conditions) = conditions {
                         for name in conditions.keys() {
                             if let Some(info) = self.acl_condition(name, acl, endpoint) {
-                                condition_types.push(info);
+                                conditions_types.push(info);
                             }
                         }
                     }
-                    output.insert("conditionsTypes".into(), Value::Array(condition_types));
-                    Value::Object(output)
+                    EndpointAcl {
+                        raw,
+                        action: raw
+                            .and_then(|obj| obj.get("action"))
+                            .and_then(Value::as_str)
+                            .map(CompactString::from),
+                        subject: raw
+                            .and_then(|obj| obj.get("subject"))
+                            .and_then(Value::as_str)
+                            .map(CompactString::from),
+                        has_conditions: conditions.is_some_and(|c| !c.is_empty()),
+                        conditions_types,
+                    }
                 })
                 .collect(),
         )
     }
 
-    fn find_property_schema<'b>(&'b self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)> {
+    fn find_property_schema<'b>(&self, schema: &'b Value, key: &str) -> Option<(&'b Value, bool)>
+    where
+        'a: 'b,
+    {
         let resolved = self.resolve(schema).unwrap_or(schema);
         let object = resolved.as_object()?;
         if let Some(property) = object.get("properties").and_then(|props| props.get(key)) {
@@ -573,8 +665,8 @@ impl<'a> Context<'a> {
         &self,
         name: &str,
         acl: &[Value],
-        endpoint: &Map<String, Value>,
-    ) -> Option<Value> {
+        endpoint: &Endpoint<'a>,
+    ) -> Option<AclCondition> {
         let condition_path = acl
             .first()?
             .pointer(&format!("/conditions/{name}"))?
@@ -585,8 +677,9 @@ impl<'a> Context<'a> {
             .and_then(|path| path.split_once('.').map(|(_, rest)| rest))
             .unwrap_or(condition_path);
         let segments: Vec<&str> = stripped.split('.').collect();
-        let parameters = endpoint.get("parameters")?.as_array()?;
+        let parameters = &endpoint.parameters;
         let mut schema: Option<&Value> = None;
+        let mut synthesized_schema_type: Option<&str> = None;
         let mut required = None;
         let mut info = None;
         let mut param_name: Option<String> = None;
@@ -595,20 +688,19 @@ impl<'a> Context<'a> {
         let matched_param = if is_explicit_body {
             None
         } else {
-            parameters.iter().find(|parameter| {
-                parameter.get("name").and_then(Value::as_str) == segments.first().copied()
-            })
+            parameters
+                .iter()
+                .find(|parameter| Some(parameter.name.as_str()) == segments.first().copied())
         };
         if let Some(parameter) = matched_param {
-            let parameter_object = parameter.get("parameterObject");
-            required = parameter_object
-                .and_then(|object| object.get("required"))
-                .and_then(Value::as_bool);
-            schema = parameter_object.and_then(|object| object.get("schema"));
-            let kind = parameter
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            if let Some(parameter_object) = parameter.parameter_object {
+                required = parameter_object.get("required").and_then(Value::as_bool);
+                schema = parameter_object.get("schema");
+            } else if parameter.synthesized_path_param {
+                required = Some(true);
+                synthesized_schema_type = Some("string");
+            }
+            let kind = parameter.kind.as_str();
             let decapitalized = kind
                 .chars()
                 .next()
@@ -619,10 +711,7 @@ impl<'a> Context<'a> {
                         .collect::<String>()
                 })
                 .unwrap_or_default();
-            let raw_param_name = parameter
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let raw_param_name = parameter.name.as_str();
             info = Some(format!("{raw_param_name} {decapitalized} parameter"));
             param_name = Some(crate::render::variable_name(raw_param_name));
             nested_path = segments
@@ -631,18 +720,17 @@ impl<'a> Context<'a> {
                 .map(|seg| (*seg).to_string())
                 .collect();
             index += 1;
-        } else if let Some(body) = parameters
-            .iter()
-            .find(|parameter| parameter.get("bodyObject").is_some())
+        } else if let Some(body_param) =
+            parameters.iter().find(|parameter| parameter.body_object.is_some())
         {
-            let body_object = body.get("bodyObject")?;
+            let body_object = body_param.body_object?;
             let content = body_object.get("content")?.as_object()?;
             let (_, media) = content.iter().find(|(name, _)| is_parameter_media(name))?;
             schema = media.get("schema");
             required = body_object.get("required").and_then(Value::as_bool);
             info = Some(format!(
                 "{} data",
-                if endpoint.get("method").and_then(Value::as_str) == Some("get") {
+                if endpoint.method == "get" {
                     "query"
                 } else {
                     "mutation"
@@ -654,14 +742,33 @@ impl<'a> Context<'a> {
             {
                 index += 1;
             }
-            if let Some(raw_body_name) = body.get("name").and_then(Value::as_str) {
-                param_name = Some(crate::render::variable_name(raw_body_name));
-                nested_path = segments
-                    .iter()
-                    .skip(index)
-                    .map(|seg| (*seg).to_string())
-                    .collect();
+            param_name = Some(crate::render::variable_name(body_param.name.as_str()));
+            nested_path = segments
+                .iter()
+                .skip(index)
+                .map(|seg| (*seg).to_string())
+                .collect();
+        }
+        if schema.is_none() && let Some(synth_type) = synthesized_schema_type {
+            if index < segments.len() {
+                return None;
             }
+            let mut result = AclCondition {
+                name: CompactString::from(name),
+                zod_schema_name: None,
+                schema_type: Some(synth_type.to_string()),
+                required,
+                info,
+                param_name: None,
+                nested_path: Vec::new(),
+            };
+            if let Some(p_name) = param_name
+                && (!nested_path.is_empty() || p_name != crate::render::variable_name(name))
+            {
+                result.param_name = Some(p_name);
+                result.nested_path = nested_path;
+            }
+            return Some(result);
         }
         while let Some(current) = schema {
             if index >= segments.len() {
@@ -677,22 +784,19 @@ impl<'a> Context<'a> {
         if is_nullable_condition_schema(schema) || is_nullable_condition_schema(leaf_schema) {
             required = Some(false);
         }
-        let mut result = Map::new();
-        result.insert("name".into(), Value::String(name.into()));
+        let mut zod_schema_name = None;
+        let mut schema_type = None;
         if let Some(reference) = leaf_schema.get("$ref").and_then(Value::as_str) {
-            result.insert(
-                "zodSchemaName".into(),
-                Value::String(schema_name(
-                    reference.rsplit('/').next().unwrap_or_default(),
-                    &self.options.schema_suffix,
-                )),
-            );
-        } else if let Some(schema_type) = leaf_schema.get("type") {
-            let resolved_type = schema_type
+            zod_schema_name = Some(schema_name(
+                reference.rsplit('/').next().unwrap_or_default(),
+                &self.options.schema_suffix,
+            ));
+        } else if let Some(raw_type) = leaf_schema.get("type") {
+            let resolved_type = raw_type
                 .as_str()
                 .filter(|ty| !ty.is_empty())
                 .or_else(|| {
-                    schema_type.as_array().and_then(|items| {
+                    raw_type.as_array().and_then(|items| {
                         items
                             .iter()
                             .filter_map(Value::as_str)
@@ -700,35 +804,36 @@ impl<'a> Context<'a> {
                     })
                 })
                 .unwrap_or("unknown");
-            result.insert("type".into(), Value::String(resolved_type.into()));
+            schema_type = Some(resolved_type.to_string());
         } else {
-            result.insert("type".into(), Value::String("unknown".into()));
+            schema_type = Some("unknown".to_string());
         }
-        if let Some(required) = required {
-            result.insert("required".into(), Value::Bool(required));
+        let mut final_param_name = None;
+        let mut final_nested_path = Vec::new();
+        if let Some(p_name) = param_name
+            && (!nested_path.is_empty() || p_name != crate::render::variable_name(name))
+        {
+            final_param_name = Some(p_name);
+            final_nested_path = nested_path;
         }
-        if let Some(info) = info {
-            result.insert("info".into(), Value::String(info));
-        }
-        if let Some(param_name) = param_name {
-            if !nested_path.is_empty() || param_name != crate::render::variable_name(name) {
-                result.insert("paramName".into(), Value::String(param_name));
-                result.insert(
-                    "nestedPath".into(),
-                    Value::Array(nested_path.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-        Some(Value::Object(result))
+        Some(AclCondition {
+            name: CompactString::from(name),
+            zod_schema_name,
+            schema_type,
+            required,
+            info,
+            param_name: final_param_name,
+            nested_path: final_nested_path,
+        })
     }
 
     fn body_parameter<E: Effects>(
         &self,
-        raw_body: &Value,
+        raw_body: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<(Value, String)>, String> {
+    ) -> Result<Option<(EndpointParam<'a>, String)>, String> {
         let body = self.resolve(raw_body).unwrap_or(raw_body);
         let Some(body_obj) = body.as_object() else {
             return Ok(None);
@@ -784,19 +889,27 @@ impl<'a> Context<'a> {
         } else {
             format!("{resolved}{chain}")
         };
-        let mut parameter = Map::new();
-        parameter.insert("name".into(), Value::String("data".into()));
-        parameter.insert("type".into(), Value::String("Body".into()));
-        if let Some(description) = body_obj.get("description") {
-            parameter.insert("description".into(), description.clone());
-        }
-        parameter.insert("zodSchema".into(), Value::String(zod));
-        parameter.insert("bodyObject".into(), body.clone());
-        Ok(Some((Value::Object(parameter), media_type.clone())))
+        Ok(Some((
+            EndpointParam {
+                name: CompactString::from("data"),
+                kind: ParamKind::Body,
+                required,
+                description: body_obj.get("description"),
+                zod_schema: zod,
+                body_object: Some(body),
+                parameter_object: None,
+                synthesized_path_param: false,
+                schema_ref: None,
+                schema_type: None,
+                resolved_schema_type: None,
+                sorting_enum_schema_name: None,
+            },
+            media_type.to_string(),
+        )))
     }
 
     fn merged_parameters(&self, indexed: &IndexedOperation<'a>) -> Vec<&'a Value> {
-        let mut values: Vec<(String, &Value)> = Vec::new();
+        let mut values: Vec<(String, &'a Value)> = Vec::new();
         for source in [indexed.path_parameters, indexed.operation.get("parameters")]
             .into_iter()
             .flatten()
@@ -822,11 +935,11 @@ impl<'a> Context<'a> {
 
     fn parameter<E: Effects>(
         &self,
-        raw: &Value,
+        raw: &'a Value,
         indexed: &IndexedOperation<'_>,
         unique_name: bool,
         effects: &E,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<EndpointParam<'a>>, String> {
         let param = self.resolve(raw).unwrap_or(raw);
         let Some(obj) = param.as_object() else {
             return Ok(None);
@@ -835,34 +948,33 @@ impl<'a> Context<'a> {
         if !matches!(location, "query" | "header" | "path") {
             return Ok(None);
         };
-        let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
-        let schema = if let Some(content) = obj.get("content").and_then(Value::as_object) {
+        let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+        let original_schema = if let Some(content) = obj.get("content").and_then(Value::as_object) {
             let (_, media) = content
                 .iter()
                 .find(|(key, _)| is_parameter_media(key))
-                .ok_or_else(|| format!("Unsupported media type for param {name}"))?;
+                .ok_or_else(|| format!("Unsupported media type for param {raw_name}"))?;
             media.get("schema").unwrap_or(media)
         } else {
             obj.get("schema").unwrap_or(&Value::Null)
         };
         let mut described_schema;
         let schema = if self.options.with_description {
-            described_schema = schema.clone();
+            described_schema = original_schema.clone();
             if let Some(object) = described_schema.as_object_mut() {
                 object.insert(
                     "description".into(),
-                    Value::String(
+                    Value::from(
                         obj.get("description")
                             .and_then(Value::as_str)
                             .unwrap_or("")
-                            .trim()
-                            .to_string(),
+                            .trim(),
                     ),
                 );
             }
             &described_schema
         } else {
-            schema
+            original_schema
         };
         let required = location == "path"
             || obj
@@ -879,7 +991,7 @@ impl<'a> Context<'a> {
         } else {
             format!("{}_{}", indexed.tag, indexed.name)
         };
-        let fallback = snake_to_camel(&format!("{op}_{name}Param"));
+        let fallback = snake_to_camel(&format!("{op}_{raw_name}Param"));
         let actual = self.resolve(schema).unwrap_or(schema);
         let root_optional_object = matches!(location, "query" | "header")
             && !required
@@ -925,41 +1037,20 @@ impl<'a> Context<'a> {
                 self.generated_dependency_names_from_references(&references),
             );
         }
-        let mut result = Map::new();
-        result.insert(
-            "name".into(),
-            Value::String(if location == "path" {
-                path_param_name(name)
-            } else {
-                name.into()
-            }),
-        );
-        result.insert(
-            "type".into(),
-            Value::String(
-                match location {
-                    "header" => "Header",
-                    "query" => "Query",
-                    _ => "Path",
-                }
-                .into(),
-            ),
-        );
-        result.insert("zodSchema".into(), Value::String(zod));
-        result.insert("parameterObject".into(), param.clone());
-        if let Some(enum_names) = obj
+        let param_obj_schema = obj.get("schema");
+        let schema_ref = param_obj_schema
+            .and_then(|s| s.get("$ref"))
+            .and_then(Value::as_str);
+        let schema_type = param_obj_schema.and_then(|s| s.get("type"));
+        let sorting_enum_schema_name = if let Some(enum_names) = obj
             .get("x-enumNames")
-            .or_else(|| schema.get("x-enumNames"))
+            .or_else(|| original_schema.get("x-enumNames"))
             .and_then(Value::as_array)
             .filter(|_| is_string_like(actual))
         {
             let enum_name = schema_name(
                 &fallback,
                 &format!("{}{}", self.options.enum_suffix, self.options.schema_suffix),
-            );
-            result.insert(
-                "parameterSortingEnumSchemaName".into(),
-                Value::String(enum_name.clone()),
             );
             let enum_code = format!(
                 "z.enum([{}])",
@@ -970,23 +1061,52 @@ impl<'a> Context<'a> {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            effects.set_generated_schema(enum_name, enum_code, &indexed.tag);
-        }
-        Ok(Some(Value::Object(result)))
+            effects.set_generated_schema(enum_name.clone(), enum_code, &indexed.tag);
+            Some(enum_name)
+        } else {
+            None
+        };
+        Ok(Some(EndpointParam {
+            name: if location == "path" {
+                CompactString::from(path_param_name(raw_name))
+            } else {
+                CompactString::from(raw_name)
+            },
+            kind: match location {
+                "header" => ParamKind::Header,
+                "query" => ParamKind::Query,
+                _ => ParamKind::Path,
+            },
+            required,
+            description: None,
+            zod_schema: zod,
+            body_object: None,
+            parameter_object: Some(param),
+            synthesized_path_param: false,
+            schema_ref,
+            schema_type,
+            resolved_schema_type: None,
+            sorting_enum_schema_name,
+        }))
     }
 
-    fn resolve<'b>(&'b self, value: &'b Value) -> Option<&'b Value> {
+    fn resolve<'b>(&self, value: &'b Value) -> Option<&'b Value>
+    where
+        'a: 'b,
+    {
         let reference = value.get("$ref")?.as_str()?;
         reference.strip_prefix('#')?;
         self.resolver.resolve_ref(reference)
     }
 
     fn collect_domain_errors<'b>(
-        &'b self,
+        &self,
         schema: &'b Value,
         seen: &mut HashSet<usize>,
-        out: &mut Vec<Value>,
-    ) {
+        out: &mut Vec<DomainError>,
+    ) where
+        'a: 'b,
+    {
         let mut current = schema;
         while current.get("$ref").and_then(Value::as_str).is_some() {
             let ptr = current as *const Value as usize;
@@ -1008,24 +1128,20 @@ impl<'a> Context<'a> {
                 .and_then(Value::as_str),
             current
                 .pointer("/properties/code/enum/0")
-                .filter(|value| value.is_number() || value.is_string()),
-        ) {
-            if current
-                .pointer("/properties/code/enum")
-                .and_then(Value::as_array)
-                .is_some_and(|values| values.len() == 1)
-            {
-                let mut domain_error = Map::new();
-                domain_error.insert("domain".into(), Value::String(domain.into()));
-                domain_error.insert("code".into(), code.clone());
-                if let Some(name) = current
+                .and_then(DomainErrorCode::from_value),
+        ) && current
+            .pointer("/properties/code/enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.len() == 1)
+        {
+            out.push(DomainError {
+                domain: CompactString::from(domain),
+                code,
+                name: current
                     .get("x-domain-error-name")
                     .and_then(Value::as_str)
-                {
-                    domain_error.insert("name".into(), Value::String(name.into()));
-                }
-                out.push(Value::Object(domain_error));
-            }
+                    .map(CompactString::from),
+            });
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(parts) = current.get(key).and_then(Value::as_array) {
@@ -1095,8 +1211,8 @@ impl Apply<'_, '_> {
 
     fn set_generated_dependencies(&self, name: &str, dependencies: Vec<String>) {
         self.state.generated_dependencies.borrow_mut().insert(
-            name.to_string(),
-            Value::Array(dependencies.into_iter().map(Value::String).collect()),
+            CompactString::from(name),
+            Value::Array(dependencies.into_iter().map(Value::from).collect()),
         );
     }
 
@@ -1104,7 +1220,7 @@ impl Apply<'_, '_> {
         self.state
             .generated_objects
             .borrow_mut()
-            .entry(name.to_string())
+            .entry(CompactString::from(name))
             .or_insert_with(|| schema.clone());
     }
 
@@ -1112,7 +1228,7 @@ impl Apply<'_, '_> {
         self.state
             .generated_schemas
             .borrow_mut()
-            .insert(name.clone(), Value::String(code));
+            .insert(CompactString::from(name.as_str()), Value::from(code));
         self.state
             .generated_tags
             .borrow_mut()
@@ -1125,62 +1241,93 @@ impl Apply<'_, '_> {
     /// TypeScript renderer does for inline enums it names by a matching component enum: the enum is then
     /// emitted with the other component enums, after the endpoint schemas.
     fn register_reference_usage(&self, reference: &str, tag: &str) {
-        if self.is_registered(reference, tag) {
-            return;
+        let needs_first = !self.state.first_tags.borrow().contains_key(reference);
+        {
+            let mut runtime_tags = self.state.runtime_tags.write().unwrap();
+            let inserted = match runtime_tags.get_mut(reference) {
+                Some(tags) => tags.insert(tag.to_string()),
+                None => {
+                    let mut tags = HashSet::default();
+                    tags.insert(tag.to_string());
+                    runtime_tags.insert(reference.to_string(), tags);
+                    true
+                }
+            };
+            if !inserted && !needs_first {
+                return;
+            }
         }
-        self.state
-            .runtime_tags
-            .write()
-            .unwrap()
-            .entry(reference.to_string())
-            .or_default()
-            .insert(tag.to_string());
-        self.state
-            .first_tags
-            .borrow_mut()
-            .entry(reference.to_string())
-            .or_insert_with(|| tag.to_string());
+        if needs_first {
+            self.state
+                .first_tags
+                .borrow_mut()
+                .entry(reference.to_string())
+                .or_insert_with(|| tag.to_string());
+        }
     }
 
-    /// Whether `tag` already uses `reference` and its first tag is recorded, in which case
-    /// registering it again changes nothing. Most registrations are repeats; skip their allocations.
-    fn is_registered(&self, reference: &str, tag: &str) -> bool {
-        self.state.first_tags.borrow().contains_key(reference)
-            && self
-                .state
-                .runtime_tags
-                .read()
-                .unwrap()
-                .get(reference)
-                .is_some_and(|tags| tags.contains(tag))
+    fn record_or_compile_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
+        let name = schema_name(
+            reference.rsplit('/').next().unwrap_or_default(),
+            &self.context.options.schema_suffix,
+        );
+        {
+            let mut pending = self.state.pending_compiles.borrow_mut();
+            if let Some(queue) = pending.as_mut() {
+                self.state
+                    .generated_schemas
+                    .borrow_mut()
+                    .entry(CompactString::from(name.as_str()))
+                    .or_insert(Value::Null);
+                self.state
+                    .generated_tags
+                    .borrow_mut()
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(tag.to_string());
+                queue.push((name, reference.to_string(), tag.to_string()));
+                return Ok(());
+            }
+        }
+        let (_, code) = self
+            .context
+            .compiler
+            .compile_reference_for_tag(reference, tag)?;
+        self.set_generated_schema(name, code, tag);
+        Ok(())
     }
 
     fn register_reference(&self, reference: &str, tag: &str) -> Result<(), String> {
-        if reference.starts_with("#/") && self.is_registered(reference, tag) {
-            return Ok(());
-        }
-        let reference = if reference.starts_with("#/") {
-            reference.to_string()
+        let reference: Cow<'_, str> = if reference.starts_with("#/") {
+            Cow::Borrowed(reference)
         } else {
-            format!(
+            Cow::Owned(format!(
                 "#/{}",
                 reference.trim_start_matches('#').trim_start_matches('/')
-            )
+            ))
         };
         let effective_tag = tag;
-        self.state
-            .runtime_tags
-            .write()
-            .unwrap()
-            .entry(reference.clone())
-            .or_default()
-            .insert(effective_tag.to_string());
+        let inserted_tag = {
+            let mut runtime_tags = self.state.runtime_tags.write().unwrap();
+            match runtime_tags.get_mut(reference.as_ref()) {
+                Some(tags) => tags.insert(effective_tag.to_string()),
+                None => {
+                    let mut tags = HashSet::default();
+                    tags.insert(effective_tag.to_string());
+                    runtime_tags.insert(reference.to_string(), tags);
+                    true
+                }
+            }
+        };
         let first_use = {
             let mut first_tags = self.state.first_tags.borrow_mut();
-            if first_tags.contains_key(&reference) {
+            if first_tags.contains_key(reference.as_ref()) {
+                if !inserted_tag {
+                    return Ok(());
+                }
                 false
             } else {
-                first_tags.insert(reference.clone(), effective_tag.to_string());
+                first_tags.insert(reference.to_string(), effective_tag.to_string());
                 true
             }
         };
@@ -1189,11 +1336,11 @@ impl Apply<'_, '_> {
                 .state
                 .registering
                 .borrow_mut()
-                .insert(reference.clone())
+                .insert(reference.to_string())
         {
             return Ok(());
         }
-        if let Some(actual) = self.context.resolver.resolve_ref(&reference) {
+        if let Some(actual) = self.context.resolver.resolve_ref(reference.as_ref()) {
             let mut refs = Vec::new();
             let mut seen = HashSet::default();
             collect_compiled_reference_order(actual, &mut refs, &mut seen);
@@ -1201,35 +1348,19 @@ impl Apply<'_, '_> {
                 self.register_reference(&child, effective_tag)?;
             }
             if actual.get("enum").is_some() {
-                let name = schema_name(
-                    reference.rsplit('/').next().unwrap_or_default(),
-                    &self.context.options.schema_suffix,
-                );
-                let (_, code) = self
-                    .context
-                    .compiler
-                    .compile_reference_for_tag(&reference, effective_tag)?;
-                self.set_generated_schema(name, code, effective_tag);
+                self.record_or_compile_reference(reference.as_ref(), effective_tag)?;
             }
         }
         if self
             .context
             .resolver
             .deep_dependencies
-            .get(&reference)
-            .is_some_and(|dependencies| dependencies.contains(&reference))
+            .get(reference.as_ref())
+            .is_some_and(|dependencies| dependencies.contains(reference.as_ref()))
         {
-            let name = schema_name(
-                reference.rsplit('/').next().unwrap_or_default(),
-                &self.context.options.schema_suffix,
-            );
-            let (_, code) = self
-                .context
-                .compiler
-                .compile_reference_for_tag(&reference, effective_tag)?;
-            self.set_generated_schema(name, code, effective_tag);
+            self.record_or_compile_reference(reference.as_ref(), effective_tag)?;
         }
-        self.state.registering.borrow_mut().remove(&reference);
+        self.state.registering.borrow_mut().remove(reference.as_ref());
         Ok(())
     }
 }
@@ -1250,7 +1381,7 @@ struct Keywords<'v> {
 }
 
 impl<'v> Keywords<'v> {
-    fn of(object: &'v Map<String, Value>) -> Self {
+    fn of(object: &'v Map) -> Self {
         let mut keywords = Self::default();
         for (key, value) in object {
             let slot = match key.as_str() {
@@ -1364,7 +1495,7 @@ fn naming_schema(compiler: &ZodCompiler, schema: &Value) -> Option<Value> {
         .matching_component_enum_ref(schema)
         .map(|reference| {
             let mut object = Map::new();
-            object.insert("$ref".into(), Value::String(reference));
+            object.insert("$ref".into(), Value::from(reference));
             Value::Object(object)
         })
 }
@@ -1601,11 +1732,6 @@ fn is_string_like(schema: &Value) -> bool {
             .is_some_and(|items| items.iter().any(is_string_like))
     })
 }
-fn copy_optional_string(from: &Map<String, Value>, to: &mut Map<String, Value>, key: &str) {
-    if let Some(value) = from.get(key) {
-        to.insert(key.into(), value.clone());
-    }
-}
 fn replace_path(path: &str) -> String {
     let mut output = String::with_capacity(path.len());
     let mut remaining = path;
@@ -1648,10 +1774,10 @@ fn path_param_name(name: &str) -> String {
         .collect::<String>()
         .replace('#', "_")
 }
-fn add_missing_path_parameters(path: &str, parameters: &mut Vec<Value>) {
+fn add_missing_path_parameters(path: &str, parameters: &mut Vec<EndpointParam<'_>>) {
     let names: HashSet<String> = parameters
         .iter()
-        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+        .map(|p| p.name.to_string())
         .collect();
     let bytes = path.as_bytes();
     let mut index = 0;
@@ -1671,7 +1797,14 @@ fn add_missing_path_parameters(path: &str, parameters: &mut Vec<Value>) {
         }
         let name = &path[start..end];
         if !names.contains(name) {
-            parameters.push(crate::json!({"name":name,"type":"Path","zodSchema":"z.string()","parameterObject":{"name":name,"required":true,"in":"path","schema":{"type":"string"}}}));
+            parameters.push(EndpointParam {
+                name: CompactString::from(name),
+                kind: ParamKind::Path,
+                required: true,
+                zod_schema: "z.string()".into(),
+                synthesized_path_param: true,
+                ..Default::default()
+            });
         }
         index = end;
     }
@@ -1834,6 +1967,7 @@ mod tests {
             crate::json::to_value(serde_yaml::from_str::<serde_yaml::Value>(source).unwrap())
                 .unwrap();
         for layout in [
+            json!({ "tsNamespaces": true, "splitByTags": true, "modelsInCommon": false, "modelsInModules": false }),
             json!({ "modelsInModules": true, "tsNamespaces": true }),
             json!({ "modelsInCommon": true }),
             json!({ "tsNamespaces": false }),
@@ -1843,7 +1977,6 @@ mod tests {
             let resolver = Resolver::new(&document, &options).unwrap();
             let sequential = EndpointExtractor::new(&document, &options, &resolver);
             let parallel = EndpointExtractor::new(&document, &options, &resolver);
-            assert!(!parallel.context.ownership_shapes_code(), "{layout}");
             assert_eq!(
                 sequential.extract_with(false).unwrap(),
                 parallel.extract_with(true).unwrap(),
@@ -1883,5 +2016,79 @@ mod tests {
                 "{layout}"
             );
         }
+    }
+
+    #[test]
+    fn speculative_parallel_extraction_handles_ownership_drift() {
+        // An inline parameter/response ref not indexed under resolver.schema_tags or
+        // crossing tags causes drift in tsNamespaces+splitByTags default mode.
+        let document = json!({
+            "openapi": "3.0.3",
+            "paths": {
+                "/alpha": {
+                    "get": {
+                        "tags": ["Alpha"],
+                        "operationId": "getAlpha",
+                        "responses": {
+                            "200": { "$ref": "#/components/responses/SharedResponse" }
+                        }
+                    }
+                },
+                "/beta": {
+                    "get": {
+                        "tags": ["Beta"],
+                        "operationId": "getBeta",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "leaf": { "$ref": "#/components/schemas/Leaf" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "responses": {
+                    "SharedResponse": {
+                        "description": "ok",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "leaf": { "$ref": "#/components/schemas/Leaf" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "schemas": {
+                    "Leaf": { "type": "object", "properties": { "id": { "type": "string" } } }
+                }
+            }
+        });
+        let options: GenerateOptions = crate::json::from_value(json!({})).unwrap();
+        let resolver = Resolver::new(&document, &options).unwrap();
+        let sequential = EndpointExtractor::new(&document, &options, &resolver);
+        let parallel = EndpointExtractor::new(&document, &options, &resolver);
+        assert!(parallel.context.ownership_shapes_code());
+        assert_eq!(
+            sequential.extract_with(false).unwrap(),
+            parallel.extract_with(true).unwrap(),
+        );
+        let (seq_data, _) = sequential.into_generated_data();
+        let (par_data, _) = parallel.into_generated_data();
+        assert_eq!(seq_data.schemas, par_data.schemas);
+        assert_eq!(seq_data.first_tags, par_data.first_tags);
     }
 }

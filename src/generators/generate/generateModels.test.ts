@@ -6,10 +6,13 @@ import { OpenAPIV3 } from "openapi-types";
 import { describe, expect, test } from "vitest";
 
 import { DEFAULT_GENERATE_OPTIONS } from "@/generators/const/options.const";
-import { getDataFromOpenAPIDoc } from "@/generators/core/getDataFromOpenAPIDoc";
-import { getNativeBindings } from "@/native/native-bindings";
+import { generateCodeFromOpenAPIDoc } from "@/generators/generateCodeFromOpenAPIDoc";
+import { GenerateOptions } from "@/generators/types/options";
 
-import { generateModels } from "./generateModels";
+const renderModels = (doc: OpenAPIV3.Document, options: GenerateOptions, tag = options.defaultTag) =>
+  generateCodeFromOpenAPIDoc(doc, { ...options, modelsOnly: true }).find((file) =>
+    file.fileName.toLowerCase().endsWith(`/${tag.toLowerCase()}.models.ts`),
+  )?.content;
 
 describe("generateModels", () => {
   test.each([false, true])("can omit JSDoc while preserving schemas (lazy: %s)", (lazySchemas) => {
@@ -35,8 +38,7 @@ describe("generateModels", () => {
         splitByTags: false,
         excludeRedundantZodSchemas: false,
       };
-      const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-      return generateModels({ resolver, data, tag: options.defaultTag })!;
+      return renderModels(doc, options)!;
     };
     const documented = render(true);
     const plain = render(false);
@@ -79,9 +81,7 @@ describe("generateModels", () => {
       splitByTags: false,
       tsNamespaces: false,
     };
-    const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-
-    const models = generateModels({ resolver, data, tag: options.defaultTag });
+    const models = renderModels(doc, options);
 
     expect(models).toContain("export type Player = { access_tags?: Array<AccessTag> };");
     expect(models).toContain("export type AccessTag = { player?: Player };");
@@ -120,9 +120,7 @@ describe("generateModels", () => {
       splitByTags: false,
       tsNamespaces: false,
     };
-    const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-
-    const models = generateModels({ resolver, data, tag: options.defaultTag });
+    const models = renderModels(doc, options);
 
     expect(models).toContain('export const StatusSchema = z.compile(z.enum(["active", "inactive"]));');
     expect(models).toContain("export const UserSchema = z.compile(z.object({ status: StatusSchema }));");
@@ -131,13 +129,11 @@ describe("generateModels", () => {
 
   test.each(
     [undefined, false, true].flatMap((compileSchemas) =>
-      ["typescript", "native"].flatMap((backend) =>
-        [false, true].map((tsNamespaces) => ({ compileSchemas, backend, tsNamespaces })),
-      ),
+      [false, true].map((tsNamespaces) => ({ compileSchemas, tsNamespaces })),
     ),
   )(
-    "validates without a compile import ($backend, compileSchemas=$compileSchemas, namespaces=$tsNamespaces)",
-    async ({ compileSchemas, backend, tsNamespaces }) => {
+    "validates without a compile import (compileSchemas=$compileSchemas, namespaces=$tsNamespaces)",
+    async ({ compileSchemas, tsNamespaces }) => {
       const doc = {
         openapi: "3.0.3",
         info: { title: "Compiled schema runtime", version: "1.0.0" },
@@ -169,17 +165,7 @@ describe("generateModels", () => {
         tsNamespaces,
         compileSchemas,
       };
-      const models =
-        backend === "native"
-          ? (
-              getNativeBindings().compileData(JSON.stringify(doc), false, JSON.stringify(options)).data as {
-                renderedModels: Record<string, string>;
-              }
-            ).renderedModels[options.defaultTag]
-          : (() => {
-              const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-              return generateModels({ resolver, data, tag: options.defaultTag });
-            })();
+      const models = renderModels(doc, options);
       expect(models).toBeDefined();
       if (!models) {
         throw new Error("Expected generated models");
@@ -279,9 +265,7 @@ describe("generateModels", () => {
       tsNamespaces: false,
       replaceOptionalWithNullish: true,
     };
-    const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-
-    const models = generateModels({ resolver, data, tag: options.defaultTag });
+    const models = renderModels(doc, options);
 
     expect(models).toContain("Team: z.lazy(() => SeasonTeamSchema.nullable())");
     expect(models).toContain("TeamPlayers: z.lazy(() => z.array(TeamPlayerSchema).nullable())");
@@ -331,15 +315,7 @@ describe("generateModels lazySchemas", () => {
     },
   } as OpenAPIV3.Document;
 
-  const render = (backend: "typescript" | "native", options: typeof DEFAULT_GENERATE_OPTIONS, tag: string) => {
-    if (backend === "native") {
-      const { renderedModels } = getNativeBindings().compileData(JSON.stringify(doc), false, JSON.stringify(options))
-        .data as { renderedModels: Record<string, string> };
-      return renderedModels[tag];
-    }
-    const { resolver, data } = getDataFromOpenAPIDoc(doc, options);
-    return generateModels({ resolver, data, tag });
-  };
+  const render = (options: GenerateOptions, tag: string) => renderModels(doc, options, tag);
 
   test("emits memoized factories, getters and a declared namespace", () => {
     const options = {
@@ -351,7 +327,7 @@ describe("generateModels lazySchemas", () => {
       lazySchemas: true,
     };
 
-    const models = render("typescript", options, "users");
+    const models = render(options, "users");
 
     expect(models).toContain("const once = <T>(create: () => T) => {");
     expect(models).toContain('const StatusSchema = once(() => z.enum(["active", "inactive"]));');
@@ -378,7 +354,7 @@ describe("generateModels lazySchemas", () => {
       lazySchemas: true,
     };
 
-    const models = render("typescript", options, options.defaultTag);
+    const models = render(options, options.defaultTag);
 
     expect(models).toContain(
       "const CategorySchema: () => z.ZodObject<z.ZodRawShape> & z.ZodType<CommonModels.Category> = once(",
@@ -397,7 +373,7 @@ describe("generateModels lazySchemas", () => {
       compileSchemas: true,
     };
 
-    const models = render("typescript", options, options.defaultTag);
+    const models = render(options, options.defaultTag);
 
     expect(models).toContain('const StatusSchema = once(() => z.compile(z.enum(["active", "inactive"])));');
     expect(models).not.toMatch(/CategorySchema[^\n]*z\.compile/);
@@ -413,7 +389,7 @@ describe("generateModels lazySchemas", () => {
       lazySchemas: true,
     };
 
-    const proxy = render("typescript", options, "users");
+    const proxy = render(options, "users");
 
     expect(proxy).toContain("export const UsersModels = {");
     expect(proxy).toContain("  get UserSchema() {\n    return CommonModels.UserSchema;\n  },");
@@ -422,7 +398,7 @@ describe("generateModels lazySchemas", () => {
     expect(proxy).not.toContain("export namespace");
   });
 
-  test.each(["typescript", "native"] as const)("native output matches typescript output (%s)", (backend) => {
+  test("renders lazy namespace exports across model layouts", () => {
     for (const layout of [{ modelsInCommon: true }, { modelsInModules: true }, {}]) {
       const options = {
         ...DEFAULT_GENERATE_OPTIONS,
@@ -432,14 +408,14 @@ describe("generateModels lazySchemas", () => {
         lazySchemas: true,
         ...layout,
       };
-      const models = render(backend, options, "users");
+      const models = render(options, "users");
       expect(models).toBeDefined();
       expect(models).toContain("export const UsersModels = {");
       expect(models).toContain("export declare namespace UsersModels {");
     }
   });
 
-  test.each(["typescript", "native"] as const)("builds schemas on first access at runtime (%s)", async (backend) => {
+  test("builds schemas on first access at runtime", async () => {
     const options = {
       ...DEFAULT_GENERATE_OPTIONS,
       excludeRedundantZodSchemas: false,
@@ -448,7 +424,7 @@ describe("generateModels lazySchemas", () => {
       tsNamespaces: true,
       lazySchemas: true,
     };
-    const models = render(backend, options, options.defaultTag);
+    const models = render(options, options.defaultTag);
     expect(models).toBeDefined();
     if (!models) {
       throw new Error("Expected generated models");

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::json::{Map, Value};
+use crate::json::{CompactString, Map, Value};
 
 pub fn parse_document(source: &str, yaml: bool) -> Result<Value, Box<dyn std::error::Error>> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -83,40 +83,62 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
         .map(|key| Entry { key, value: 0..0 })
         .collect();
 
-    // Every value to parse, in order: whole top-level values and the entries of split objects.
-    let mut units: Vec<Range<usize>> = Vec::new();
+    // Every value to parse, in order: whole top-level values and the (key, value) entries of split objects.
+    let mut units: Vec<(Option<Range<usize>>, Range<usize>)> = Vec::new();
     for plan in &plans {
         match plan {
-            Plan::Whole(range) => units.push(range.clone()),
-            Plan::Split(entries) => units.extend(entries.iter().map(|entry| entry.value.clone())),
+            Plan::Whole(range) => units.push((None, range.clone())),
+            Plan::Split(entries) => units.extend(
+                entries
+                    .iter()
+                    .map(|entry| (Some(entry.key.clone()), entry.value.clone())),
+            ),
             Plan::Components(sections) => {
                 for (_, entries, whole) in sections {
                     match entries {
-                        Some(entries) => {
-                            units.extend(entries.iter().map(|entry| entry.value.clone()))
-                        }
-                        None => units.push(whole.clone()),
+                        Some(entries) => units.extend(
+                            entries
+                                .iter()
+                                .map(|entry| (Some(entry.key.clone()), entry.value.clone())),
+                        ),
+                        None => units.push((None, whole.clone())),
                     }
                 }
             }
         }
     }
-    let parse = |range: &Range<usize>| serde_json::from_str::<Value>(&source[range.clone()]).ok();
-    let parsed: Vec<Option<Value>> =
+    let decode_key = |range: &Range<usize>| {
+        let raw = &source[range.clone()];
+        let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+        if memchr::memchr(b'\\', inner.as_bytes()).is_none() {
+            Some(CompactString::new(inner))
+        } else {
+            serde_json::from_str::<CompactString>(raw).ok()
+        }
+    };
+    let parse = |(key_range, value_range): &(Option<Range<usize>>, Range<usize>)| {
+        let parsed_key = match key_range {
+            Some(range) => Some(decode_key(range)?),
+            None => None,
+        };
+        let value = serde_json::from_str::<Value>(&source[value_range.clone()]).ok()?;
+        Some((parsed_key, value))
+    };
+    let parsed: Vec<Option<(Option<CompactString>, Value)>> =
         crate::render_pool::install(|| units.par_iter().map(parse).collect())
             .unwrap_or_else(|_| units.iter().map(parse).collect());
     let mut values = parsed.into_iter();
     let mut next = || values.next().flatten();
-    let key = |range: &Range<usize>| serde_json::from_str::<String>(&source[range.clone()]).ok();
 
     let mut document = Map::with_capacity(root.len());
     for (entry, plan) in root.iter().zip(plans) {
         let value = match plan {
-            Plan::Whole(_) => next()?,
+            Plan::Whole(_) => next()?.1,
             Plan::Split(entries) => {
                 let mut map = Map::with_capacity(entries.len());
-                for entry in &entries {
-                    map.insert(key(&entry.key)?, next()?);
+                for _ in &entries {
+                    let (parsed_key, value) = next()?;
+                    map.insert(parsed_key?, value);
                 }
                 Value::Object(map)
             }
@@ -126,20 +148,21 @@ fn parse_json_in_parallel(source: &str) -> Option<Value> {
                     let section = match entries {
                         Some(entries) => {
                             let mut map = Map::with_capacity(entries.len());
-                            for entry in &entries {
-                                map.insert(key(&entry.key)?, next()?);
+                            for _ in &entries {
+                                let (parsed_key, value) = next()?;
+                                map.insert(parsed_key?, value);
                             }
                             Value::Object(map)
                         }
-                        None => next()?,
+                        None => next()?.1,
                     };
-                    components.insert(key(&section_key)?, section);
+                    components.insert(decode_key(&section_key)?, section);
                 }
                 Value::Object(components)
             }
         };
         // Like serde_json, a repeated key keeps its first position and takes the last value.
-        document.insert(key(&entry.key)?, value);
+        document.insert(decode_key(&entry.key)?, value);
     }
     Some(Value::Object(document))
 }
@@ -234,8 +257,8 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
         b'{' | b'[' => {
             let mut depth = 0usize;
             let mut position = start;
-            loop {
-                match bytes.get(position)? {
+            while position < bytes.len() {
+                match bytes[position] {
                     b'"' => {
                         position = string_end(bytes, position)?;
                         continue;
@@ -256,6 +279,7 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
                 }
                 position += 1;
             }
+            None
         }
         _ => {
             let mut position = start;

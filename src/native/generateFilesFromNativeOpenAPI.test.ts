@@ -28,7 +28,7 @@ describe("supportsCompleteNativeRender", () => {
     ["unsplit output", { splitByTags: false }],
     ["inline endpoints", { inlineEndpoints: true }],
     ["workspace context", { workspaceContext: ["officeId"] }],
-  ])("does not claim full native support for %s", (_name, override) => {
-    expect(supportsCompleteNativeRender({ ...supportedOptions, ...override })).toBe(false);
+  ])("claims full native support for %s", (_name, override) => {
+    expect(supportsCompleteNativeRender({ ...supportedOptions, ...override })).toBe(true);
   });
 });

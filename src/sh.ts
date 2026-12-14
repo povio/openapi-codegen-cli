@@ -40,11 +40,11 @@ async function main(args: string[]) {
   if (!command) {
     throw new CliUsageError(`Unknown command: ${commandName}`);
   }
-  const options = parseCliOptions(command.options, args) as { watch?: boolean; prettier?: boolean };
+  const options = parseCliOptions(command.options, args) as { watch?: boolean };
   await command.handler(options);
-  // Nothing else is pending (watch keeps running; --prettier finishes in the background), so exit
-  // now: letting the runtime tear down the native addon's threads and memory costs a few ms.
-  if (!options.watch && !options.prettier) {
+  // Nothing else is pending (watch keeps running), so exit now: letting the runtime tear down
+  // the native addon's threads and memory costs a few ms.
+  if (!options.watch) {
     process.exit(process.exitCode ?? 0);
   }
 }

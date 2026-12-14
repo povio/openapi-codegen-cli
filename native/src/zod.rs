@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use crate::json::{Map, Value};
+use crate::json::{CompactString, Map, Value};
 use indexmap::IndexMap as BaseIndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -27,11 +27,11 @@ struct Meta {
 /// A type-array variant overrides only its type; the JSON tree is never copied.
 #[derive(Clone, Copy)]
 struct SchemaView<'a> {
-    object: &'a Map<String, Value>,
+    object: &'a Map,
     schema_type: Option<&'a Value>,
 }
 impl<'a> SchemaView<'a> {
-    fn new(object: &'a Map<String, Value>) -> Self {
+    fn new(object: &'a Map) -> Self {
         Self {
             object,
             schema_type: object.get("type"),
@@ -60,7 +60,7 @@ pub struct ZodCompiler<'a> {
     root_enums: HashMap<String, String>,
     extracted_enums: IndexMap<String, (String, String)>,
     extracted_enum_tags_by_name: HashMap<String, String>,
-    extracted_enum_objects: Map<String, Value>,
+    extracted_enum_objects: Map,
     extracted_enum_usage_tags: HashMap<String, Vec<String>>,
     circular_getters: HashSet<String>,
     runtime_tags: RuntimeTags,
@@ -112,7 +112,7 @@ impl<'a> ZodCompiler<'a> {
         }
     }
 
-    pub fn compile_components(&self) -> Result<Map<String, Value>, String> {
+    pub fn compile_components(&self) -> Result<Map, String> {
         self.compile_components_with_tags(&HashMap::default())
     }
 
@@ -132,7 +132,7 @@ impl<'a> ZodCompiler<'a> {
     pub fn compile_components_with_tags(
         &self,
         first_tags: &HashMap<String, String>,
-    ) -> Result<Map<String, Value>, String> {
+    ) -> Result<Map, String> {
         let mut result = Map::new();
         let Some(schemas) = self
             .document
@@ -145,7 +145,7 @@ impl<'a> ZodCompiler<'a> {
         // Extraction is done, so ownership no longer changes: every component compiles on its
         // own. Compile them in parallel and keep the results (and the first error) in schema order.
         let compile_one =
-            |(name, schema): (&String, &Value)| -> Result<Option<(String, String)>, String> {
+            |(name, schema): (&CompactString, &Value)| -> Result<Option<(String, String)>, String> {
                 let zod_name = schema_name(name, &self.options.schema_suffix);
                 let reference = format!("#/components/schemas/{name}");
                 // Endpoints can use a component enum without referencing it (see `matching_component_enum_ref`).
@@ -173,7 +173,7 @@ impl<'a> ZodCompiler<'a> {
                 };
                 Ok(Some((zod_name, code)))
             };
-        let entries: Vec<(&String, &Value)> = schemas.iter().collect();
+        let entries: Vec<(&CompactString, &Value)> = schemas.iter().collect();
         let compiled: Vec<Result<Option<(String, String)>, String>> =
             crate::render_pool::install(|| {
                 entries
@@ -184,7 +184,7 @@ impl<'a> ZodCompiler<'a> {
             .unwrap_or_else(|_| entries.iter().map(|&entry| compile_one(entry)).collect());
         for entry in compiled {
             if let Some((zod_name, code)) = entry? {
-                result.insert(zod_name, Value::String(code));
+                result.insert(zod_name.into(), Value::String(code.into()));
             }
         }
         Ok(result)
@@ -242,14 +242,19 @@ impl<'a> ZodCompiler<'a> {
         )
     }
 
-    pub fn extracted_schema_codes(&self) -> Map<String, Value> {
+    pub fn extracted_schema_codes(&self) -> Map {
         self.extracted_enums
             .iter()
-            .map(|(code, (name, _))| (name.clone(), Value::String(code.clone())))
+            .map(|(code, (name, _))| {
+                (
+                    CompactString::from(name.as_str()),
+                    Value::String(code.as_str().into()),
+                )
+            })
             .collect()
     }
 
-    pub fn extracted_schema_objects(&self) -> Map<String, Value> {
+    pub fn extracted_schema_objects(&self) -> Map {
         self.extracted_enum_objects.clone()
     }
 
@@ -604,7 +609,7 @@ impl<'a> ZodCompiler<'a> {
 
     fn compile_object(
         &self,
-        schema: &Map<String, Value>,
+        schema: &Map,
         _meta: Meta,
         tag: &str,
         root_ref: Option<&str>,
@@ -805,6 +810,14 @@ impl<'a> ZodCompiler<'a> {
             .map(|config| config.namespace_suffix.as_str())
             .unwrap_or("Models");
         format!("{}{suffix}", capitalize(tag))
+    }
+
+    pub(crate) fn is_extracted_enum_override(&self, reference: &str) -> bool {
+        let name = schema_name(
+            reference.rsplit('/').next().unwrap_or_default(),
+            &self.options.schema_suffix,
+        );
+        self.extracted_enum_tags_by_name.contains_key(&name)
     }
 
     fn schema_tag(&self, reference: &str) -> String {
@@ -1028,7 +1041,7 @@ pub(crate) fn string_literal(value: &str) -> String {
 /// `getTupleSchemaParts`: OpenAPI 3.1 `prefixItems` (rest from `items`), the older `items: [...]`
 /// form (rest from `additionalItems`), or `items: false` (an empty tuple). A missing rest allows
 /// unknown elements; `false` closes the tuple.
-pub(crate) fn tuple_parts(schema: &Map<String, Value>) -> Option<(&[Value], Option<&Value>)> {
+pub(crate) fn tuple_parts(schema: &Map) -> Option<(&[Value], Option<&Value>)> {
     if let Some(items) = schema.get("prefixItems").and_then(Value::as_array) {
         let rest = schema.get("items").filter(|rest| !rest.is_array());
         return Some((items.as_slice(), rest));
@@ -1044,7 +1057,7 @@ pub(crate) fn tuple_parts(schema: &Map<String, Value>) -> Option<(&[Value], Opti
 
 /// The element schemas of an array, in the order the TypeScript `iterateSchema` visits them:
 /// tuple members and then a rest schema, or the single `items` schema.
-pub(crate) fn array_item_schemas(schema: &Map<String, Value>) -> Vec<&Value> {
+pub(crate) fn array_item_schemas(schema: &Map) -> Vec<&Value> {
     match tuple_parts(schema) {
         Some((items, rest)) => items
             .iter()
@@ -1059,7 +1072,7 @@ pub(crate) fn array_item_schemas(schema: &Map<String, Value>) -> Vec<&Value> {
 /// when `hasSchemaType(schema, "array")`, so generic JSON walkers skip such stray keywords. Objects
 /// without a string (or string array) `type` are left alone, since a walker cannot tell a schema
 /// from e.g. a `properties` map with a property named `items`.
-pub(crate) fn is_stray_array_keyword(object: &Map<String, Value>, key: &str) -> bool {
+pub(crate) fn is_stray_array_keyword(object: &Map, key: &str) -> bool {
     matches!(key, "items" | "prefixItems" | "additionalItems")
         && matches!(
             object.get("type"),
@@ -1076,7 +1089,7 @@ pub(crate) fn has_schema_type(schema: &Value, schema_type: &str) -> bool {
         .is_some_and(|object| object_has_schema_type(object, schema_type))
 }
 
-pub(crate) fn object_has_schema_type(object: &Map<String, Value>, schema_type: &str) -> bool {
+pub(crate) fn object_has_schema_type(object: &Map, schema_type: &str) -> bool {
     match object.get("type") {
         Some(Value::String(value)) => value == schema_type,
         Some(Value::Array(types)) => types
@@ -1252,7 +1265,7 @@ fn escape_pattern(value: &str) -> String {
 struct ExtractedEnumCandidate {
     name_segments: Vec<Vec<String>>,
     tags: HashSet<String>,
-    schema_object: Map<String, Value>,
+    schema_object: Map,
 }
 
 fn collect_extracted_enums(
@@ -1262,7 +1275,7 @@ fn collect_extracted_enums(
     root_enums: &HashMap<String, String>,
 ) -> (
     IndexMap<String, (String, String)>,
-    Map<String, Value>,
+    Map,
     HashMap<String, Vec<String>>,
 ) {
     if !options.extract_enums {
@@ -1270,7 +1283,7 @@ fn collect_extracted_enums(
     }
     // Every operation, then every component, contributes candidates on its own; merging their
     // candidates in that order equals collecting them one after another, so scan them in parallel.
-    let components: Vec<(&String, &Value)> = document
+    let components: Vec<(&CompactString, &Value)> = document
         .pointer("/components/schemas")
         .and_then(Value::as_object)
         .into_iter()
@@ -1283,28 +1296,32 @@ fn collect_extracted_enums(
         collect_operation_enum_candidates(document, resolver, operation, name, &mut candidates);
         candidates
     };
-    let scan_component = |&(component_name, schema): &(&String, &Value)| {
+    let scan_component = |&(component_name, schema): &(&CompactString, &Value)| {
         let mut candidates = IndexMap::default();
         let reference = format!("#/components/schemas/{component_name}");
-        let tags = resolver
-            .schema_tags
-            .get(&reference)
-            .cloned()
-            .unwrap_or_default();
-        collect_inline_enum_candidates(schema, &[component_name.clone()], &tags, &mut candidates);
+        let tags = resolver.schema_tags.get(&reference);
+        collect_inline_enum_candidates(
+            schema,
+            &[component_name.to_string()],
+            tags,
+            &mut candidates,
+        );
         candidates
     };
     let operations = resolver.operations.iter().zip(&operation_names);
     let partials: Vec<IndexMap<String, ExtractedEnumCandidate>> =
         crate::render_pool::install(|| {
             let operations: Vec<_> = operations.clone().collect();
-            let mut partials: Vec<_> = operations.into_par_iter().map(scan_operation).collect();
-            partials.extend(
-                components
-                    .par_iter()
-                    .map(scan_component)
-                    .collect::<Vec<_>>(),
+            let (mut partials, component_partials) = rayon::join(
+                || {
+                    operations
+                        .into_par_iter()
+                        .map(scan_operation)
+                        .collect::<Vec<_>>()
+                },
+                || components.par_iter().map(scan_component).collect::<Vec<_>>(),
             );
+            partials.extend(component_partials);
             partials
         })
         .unwrap_or_else(|_| {
@@ -1353,7 +1370,7 @@ fn collect_extracted_enums(
         .iter()
         .map(|(code, (name, _))| {
             (
-                name.clone(),
+                CompactString::from(name.as_str()),
                 Value::Object(candidates[code].schema_object.clone()),
             )
         })
@@ -1513,8 +1530,8 @@ fn collect_operation_enum_candidates(
                     .unwrap_or_default()
                     .to_string(),
             ];
-            add_enum_candidate(schema, &segments, &tags, candidates);
-            collect_inline_enum_candidates(schema, &segments, &tags, candidates);
+            add_enum_candidate(schema, &segments, Some(&tags), candidates);
+            collect_inline_enum_candidates(schema, &segments, Some(&tags), candidates);
         }
     }
     if let Some(body) = operation.operation.get("requestBody") {
@@ -1535,7 +1552,7 @@ fn collect_operation_enum_candidates(
                     collect_inline_enum_candidates(
                         schema,
                         &[format!("{operation_name}Body")],
-                        &tags,
+                        Some(&tags),
                         candidates,
                     );
                 }
@@ -1569,7 +1586,12 @@ fn collect_operation_enum_candidates(
                         } else {
                             format!("{operation_name}{status}ErrorResponse")
                         };
-                        collect_inline_enum_candidates(schema, &[name], &tags, candidates);
+                        collect_inline_enum_candidates(
+                            schema,
+                            &[name],
+                            Some(&tags),
+                            candidates,
+                        );
                     }
                 }
             }
@@ -1580,7 +1602,7 @@ fn collect_operation_enum_candidates(
 fn add_enum_candidate(
     schema: &Value,
     segments: &[String],
-    tags: &HashSet<String>,
+    tags: Option<&HashSet<String>>,
     candidates: &mut IndexMap<String, ExtractedEnumCandidate>,
 ) {
     if let Some(code) = enum_code(schema) {
@@ -1589,14 +1611,16 @@ fn add_enum_candidate(
         if let Some(object) = schema.as_object() {
             candidate.schema_object.extend(object.clone());
         }
-        candidate.tags.extend(tags.iter().cloned());
+        if let Some(tags) = tags {
+            candidate.tags.extend(tags.iter().cloned());
+        }
     }
 }
 
 fn collect_inline_enum_candidates(
     schema: &Value,
     segments: &[String],
-    tags: &HashSet<String>,
+    tags: Option<&HashSet<String>>,
     candidates: &mut IndexMap<String, ExtractedEnumCandidate>,
 ) {
     let Some(object) = schema.as_object() else {
@@ -1618,9 +1642,12 @@ fn collect_inline_enum_candidates(
     }
     if let Some(properties) = object.get("properties").and_then(Value::as_object) {
         for (property_name, property) in properties {
-            let mut property_segments = segments.to_vec();
-            property_segments.push(property_name.clone());
-            add_enum_candidate(property, &property_segments, tags, candidates);
+            if property.get("enum").and_then(Value::as_array).is_some() {
+                let mut property_segments = Vec::with_capacity(segments.len() + 1);
+                property_segments.extend_from_slice(segments);
+                property_segments.push(property_name.to_string());
+                add_enum_candidate(property, &property_segments, tags, candidates);
+            }
             // The JS schema iterator carries the original context into nested schemas.
             collect_inline_enum_candidates(property, segments, tags, candidates);
         }

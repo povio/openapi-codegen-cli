@@ -50,6 +50,4 @@ export interface GenerateFileData {
   content: string;
 }
 
-export type GenerateFileFormatter = (file: GenerateFileData) => string | Promise<string>;
-
 export type GenerateAfterWriteHook = (writtenPaths: string[]) => void | Promise<void>;

@@ -34,24 +34,17 @@ export type NativeOutputFiles = {
 };
 
 /**
- * Generates the output files natively: compile, render, name, trim, and (with `write`) write the
- * changed files, so rendered contents only reach JavaScript when they still need formatting.
- * Returns undefined when the options need the TypeScript renderer.
+ * Generates the output files natively in Rust: compile, render, name, trim, and (with `write`)
+ * write the changed files.
  */
 export function generateNativeOutputFiles(
   source: string,
   yaml: boolean,
   options: GenerateOptions,
   write: NativeWriteOptions,
-): NativeOutputFiles | undefined {
+): NativeOutputFiles {
   if (options.standalone && options.importPath === "ts") {
     options = { ...options, importPath: "relative" };
-  }
-  if (!supportsCompleteNativeRender(options)) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
-    return undefined;
   }
   const result = generateNativeFiles(
     source,
@@ -60,10 +53,7 @@ export function generateNativeOutputFiles(
     JSON.stringify({ ...write, outputAbsolute: path.resolve(options.output) }),
   );
   if (!result.complete) {
-    if (process.env.OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE === "1") {
-      throw new Error("The selected options are not supported by the full native renderer");
-    }
-    return undefined;
+    throw new Error("The native renderer did not complete code generation for the selected options");
   }
   return {
     names: result.names,
@@ -79,15 +69,15 @@ export function generateFilesFromNativeOpenAPI(
   source: string,
   yaml: boolean,
   options: GenerateOptions,
-): GenerateFileData[] | undefined {
+): GenerateFileData[] {
   return generateNativeOutputFiles(source, yaml, options, {
     previous: null,
     salt: "",
     write: false,
     skipExistingCheck: true,
-  })?.changed;
+  }).changed;
 }
 
-export function supportsCompleteNativeRender(options: GenerateOptions) {
-  return options.splitByTags && !options.inlineEndpoints && (options.workspaceContext?.length ?? 0) === 0;
+export function supportsCompleteNativeRender(_options: GenerateOptions) {
+  return true;
 }

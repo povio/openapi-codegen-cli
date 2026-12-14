@@ -16,23 +16,11 @@ describe("generated model runtime across valid layouts", () => {
 
   test.each(layouts)("loads and validates models for $name", async (scenario) => {
     const source = await readFile("test/petstore.yaml", "utf8");
-    const previous = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = "1";
-    let generated;
-    try {
-      generated = renderParityCase(
-        source,
-        {
-          ...scenario,
-          options: { ...scenario.options, importPath: "relative" },
-        },
-        "native",
-      );
-    } finally {
-      if (previous === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-      else process.env.OPENAPI_CODEGEN_NATIVE = previous;
-    }
-    expect(["full-native", "hybrid-native"]).toContain(generated.route);
+    const generated = renderParityCase(source, {
+      ...scenario,
+      options: { ...scenario.options, importPath: "relative" },
+    });
+    expect(generated.route).toBe("full-native");
     const models = generated.files.filter(({ fileName }) => fileName.endsWith(".models.ts"));
     expect(models.length).toBeGreaterThan(0);
     const directory = await mkdtemp(path.join(os.tmpdir(), "native-layout-runtime-"));

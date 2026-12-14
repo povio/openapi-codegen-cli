@@ -354,17 +354,7 @@ describe("tuple responses and members", () => {
           options,
         );
         const source = JSON.stringify(document);
-        let actual;
-        if (variant.splitByTags === false) {
-          vi.stubEnv("OPENAPI_CODEGEN_NATIVE", "1");
-          vi.stubEnv("OPENAPI_CODEGEN_REQUIRE_FULL_NATIVE", "0");
-          expect(generateFilesFromNativeOpenAPI(source, false, options)).toBeUndefined();
-          const compileData = vi.spyOn(getNativeBindings(), "compileData");
-          actual = generateCodeFromOpenAPIDoc(JSON.parse(source), options, undefined, { source, yaml: false });
-          expect(compileData).toHaveBeenCalled();
-        } else {
-          actual = generateFilesFromNativeOpenAPI(source, false, options);
-        }
+        const actual = generateFilesFromNativeOpenAPI(source, false, options);
         expect(actual).toEqual(expected);
 
         const tag = variant.splitByTags === false ? "common" : "tuples";

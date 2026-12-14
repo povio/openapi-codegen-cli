@@ -7,18 +7,16 @@ import { describe, expect, test } from "vitest";
 import { writeGenerateFileData } from "./file.utils";
 
 describe("Utils: file", () => {
-  test("writes formatted content instead of raw generated content", async () => {
+  test("writes generated content to disk", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openapi-codegen-file-utils-"));
     const filePath = path.join(tempDir, "generated.ts");
 
-    await writeGenerateFileData([{ fileName: filePath, content: "export   const value=1;\n" }], {
-      formatGeneratedFile: async ({ content }) => content.replace("export   const value=1;", "export const value = 1;"),
-    });
+    await writeGenerateFileData([{ fileName: filePath, content: "export const value = 1;\n" }]);
 
     expect(fs.readFileSync(filePath, "utf-8")).toBe("export const value = 1;\n");
   });
 
-  test("does not rewrite the file when formatted content stays the same", async () => {
+  test("does not rewrite the file when content stays the same", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openapi-codegen-file-utils-"));
     const filePath = path.join(tempDir, "generated.ts");
     const initialContent = "export const value = 1;\n";
@@ -28,9 +26,7 @@ describe("Utils: file", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 15));
 
-    await writeGenerateFileData([{ fileName: filePath, content: "export   const value=1;\n" }], {
-      formatGeneratedFile: async () => initialContent,
-    });
+    await writeGenerateFileData([{ fileName: filePath, content: initialContent }]);
 
     const afterStat = fs.statSync(filePath);
 

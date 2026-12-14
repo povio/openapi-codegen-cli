@@ -2,11 +2,10 @@ import path from "path";
 
 import { runGenerate } from "@/generators/run/generate.runner";
 import { OpenAPICodegenConfig } from "@/generators/types/config";
-import { GenerateAfterWriteHook, GenerateFileFormatter } from "@/generators/types/generate";
+import { GenerateAfterWriteHook } from "@/generators/types/generate";
 import { Profiler } from "@/helpers/profile.helper";
 
 export type OpenApiCodegenPluginConfig = OpenAPICodegenConfig & {
-  formatGeneratedFile?: GenerateFileFormatter;
   onAfterWrite?: GenerateAfterWriteHook;
 };
 
@@ -19,7 +18,7 @@ export function createOpenApiCodegenRunner(
   options: OpenApiCodegenRunnerOptions = {},
 ) {
   let queue: Promise<void> = Promise.resolve();
-  const { formatGeneratedFile, onAfterWrite, ...fileConfig } = config;
+  const { onAfterWrite, ...fileConfig } = config;
 
   const enqueueGenerate = (root: string) => {
     const run = queue
@@ -28,7 +27,6 @@ export function createOpenApiCodegenRunner(
         const profiler = new Profiler(process.env.OPENAPI_CODEGEN_PROFILE === "1");
         await runGenerate({
           fileConfig: normalizeOpenApiCodegenPaths(fileConfig, root),
-          formatGeneratedFile,
           onAfterWrite,
           profiler,
         });

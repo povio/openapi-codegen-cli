@@ -63,7 +63,7 @@ pub struct ResolverStats {
 pub struct IndexedOperation<'a> {
     pub path: &'a str,
     pub method: &'static str,
-    pub operation: &'a Map<String, Value>,
+    pub operation: &'a Map,
     pub tag: String,
     pub name: String,
     pub path_parameters: Option<&'a Value>,
@@ -167,6 +167,10 @@ impl<'a> Resolver<'a> {
             return Some(schema);
         }
         self.document.pointer(reference.strip_prefix('#')?)
+    }
+
+    pub(crate) fn has_component_schema(&self, reference: &str) -> bool {
+        self.component_schemas.contains_key(reference)
     }
 
     pub fn stats(&self, document: &Value) -> ResolverStats {

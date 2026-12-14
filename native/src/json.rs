@@ -15,12 +15,13 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
 };
 
+pub use compact_str::CompactString;
 pub use serde_json::Number;
 
 /// Insertion-ordered map. Like `serde_json::Map` with `preserve_order`, `remove` swaps the last
 /// entry into the removed slot.
 #[derive(Clone)]
-pub struct Map<K = String, V = Value>(IndexMap<K, V, FxBuildHasher>);
+pub struct Map<K = CompactString, V = Value>(IndexMap<K, V, FxBuildHasher>);
 
 /// Order-insensitive, like `serde_json::Map` (and `IndexMap`) equality.
 impl<K: std::hash::Hash + Eq, V: PartialEq> PartialEq for Map<K, V> {
@@ -122,7 +123,7 @@ impl<'m, K, V> IntoIterator for &'m mut Map<K, V> {
     }
 }
 
-impl<V> Index<&str> for Map<String, V> {
+impl<V> Index<&str> for Map<CompactString, V> {
     type Output = V;
     fn index(&self, key: &str) -> &V {
         self.0.get(key).expect("key not in map")
@@ -136,9 +137,9 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(Number),
-    String(String),
+    String(CompactString),
     Array(Vec<Value>),
-    Object(Map<String, Value>),
+    Object(Map<CompactString, Value>),
 }
 
 static NULL: Value = Value::Null;
@@ -193,14 +194,14 @@ impl Value {
         Some(target)
     }
 
-    pub fn as_object(&self) -> Option<&Map<String, Value>> {
+    pub fn as_object(&self) -> Option<&Map> {
         match self {
             Value::Object(map) => Some(map),
             _ => None,
         }
     }
 
-    pub fn as_object_mut(&mut self) -> Option<&mut Map<String, Value>> {
+    pub fn as_object_mut(&mut self) -> Option<&mut Map> {
         match self {
             Value::Object(map) => Some(map),
             _ => None,
@@ -339,6 +340,15 @@ impl ValueIndex for String {
     }
 }
 
+impl ValueIndex for CompactString {
+    fn index_into<'v>(&self, value: &'v Value) -> Option<&'v Value> {
+        self.as_str().index_into(value)
+    }
+    fn index_into_mut<'v>(&self, value: &'v mut Value) -> Option<&'v mut Value> {
+        self.as_str().index_into_mut(value)
+    }
+}
+
 impl ValueIndex for usize {
     fn index_into<'v>(&self, value: &'v Value) -> Option<&'v Value> {
         value.as_array()?.get(*self)
@@ -372,7 +382,7 @@ impl IndexMut<&str> for Value {
             *self = Value::Object(Map::new());
         }
         match self {
-            Value::Object(map) => map.entry(key.to_string()).or_insert(Value::Null),
+            Value::Object(map) => map.entry(CompactString::new(key)).or_insert(Value::Null),
             _ => panic!("cannot index into a non-object JSON value with a key"),
         }
     }
@@ -438,7 +448,7 @@ impl Serialize for Value {
     }
 }
 
-impl<V: Serialize> Serialize for Map<String, V> {
+impl<K: Serialize, V: Serialize> Serialize for Map<K, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_map(Some(self.len()))?;
         for (key, value) in self.iter() {
@@ -471,10 +481,10 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
             }
             fn visit_str<E>(self, value: &str) -> Result<Value, E> {
-                Ok(Value::String(value.to_string()))
+                Ok(Value::String(CompactString::new(value)))
             }
             fn visit_string<E>(self, value: String) -> Result<Value, E> {
-                Ok(Value::String(value))
+                Ok(Value::String(CompactString::from(value)))
             }
             fn visit_none<E>(self) -> Result<Value, E> {
                 Ok(Value::Null)
@@ -494,7 +504,7 @@ impl<'de> Deserialize<'de> for Value {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
                 let mut map = Map::with_capacity(access.size_hint().unwrap_or(0).min(4096));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                while let Some((key, value)) = access.next_entry::<CompactString, Value>()? {
                     map.insert(key, value);
                 }
                 Ok(Value::Object(map))
@@ -510,13 +520,13 @@ impl From<serde_json::Value> for Value {
             serde_json::Value::Null => Value::Null,
             serde_json::Value::Bool(value) => Value::Bool(value),
             serde_json::Value::Number(number) => Value::Number(number),
-            serde_json::Value::String(string) => Value::String(string),
+            serde_json::Value::String(string) => Value::String(CompactString::from(string)),
             serde_json::Value::Array(list) => {
                 Value::Array(list.into_iter().map(Value::from).collect())
             }
             serde_json::Value::Object(map) => Value::Object(
                 map.into_iter()
-                    .map(|(key, value)| (key, Value::from(value)))
+                    .map(|(key, value)| (CompactString::from(key), Value::from(value)))
                     .collect(),
             ),
         }
@@ -529,13 +539,13 @@ impl From<Value> for serde_json::Value {
             Value::Null => serde_json::Value::Null,
             Value::Bool(value) => serde_json::Value::Bool(value),
             Value::Number(number) => serde_json::Value::Number(number),
-            Value::String(string) => serde_json::Value::String(string),
+            Value::String(string) => serde_json::Value::String(String::from(string)),
             Value::Array(list) => {
                 serde_json::Value::Array(list.into_iter().map(serde_json::Value::from).collect())
             }
             Value::Object(map) => serde_json::Value::Object(
                 map.into_iter()
-                    .map(|(key, value)| (key, serde_json::Value::from(value)))
+                    .map(|(key, value)| (String::from(key), serde_json::Value::from(value)))
                     .collect(),
             ),
         }
@@ -554,6 +564,7 @@ macro_rules! from_primitive {
 
 from_primitive!(
     bool => Bool,
+    CompactString => String,
     String => String,
     &str => String,
     i32 => Number,
@@ -578,8 +589,8 @@ impl From<Vec<Value>> for Value {
     }
 }
 
-impl From<Map<String, Value>> for Value {
-    fn from(map: Map<String, Value>) -> Self {
+impl From<Map<CompactString, Value>> for Value {
+    fn from(map: Map<CompactString, Value>) -> Self {
         Value::Object(map)
     }
 }
@@ -616,6 +627,12 @@ impl PartialEq<&str> for Value {
 
 impl PartialEq<String> for Value {
     fn eq(&self, other: &String) -> bool {
+        self.as_str() == Some(other.as_str())
+    }
+}
+
+impl PartialEq<CompactString> for Value {
+    fn eq(&self, other: &CompactString) -> bool {
         self.as_str() == Some(other.as_str())
     }
 }
@@ -671,6 +688,7 @@ macro_rules! json {
     };
 }
 
+#[cfg(feature = "napi-bindings")]
 impl napi::bindgen_prelude::ToNapiValue for Value {
     unsafe fn to_napi_value(
         env: napi::sys::napi_env,
@@ -681,6 +699,7 @@ impl napi::bindgen_prelude::ToNapiValue for Value {
     }
 }
 
+#[cfg(feature = "napi-bindings")]
 impl napi::bindgen_prelude::FromNapiValue for Value {
     unsafe fn from_napi_value(
         env: napi::sys::napi_env,

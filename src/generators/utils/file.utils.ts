@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-import { GenerateFileData, GenerateFileFormatter } from "@/generators/types/generate";
+import { GenerateFileData } from "@/generators/types/generate";
 import { GenerateOptions } from "@/generators/types/options";
 
 function readFileSync(filePath: string) {
@@ -32,13 +32,20 @@ export function getOutputFileName({ output, fileName }: { output: string; fileNa
 }
 
 type WriteGenerateFileDataOptions = {
-  formatGeneratedFile?: GenerateFileFormatter;
   skipExistingCheck?: boolean;
 };
 
+async function writeFileBytes(file: string, data: string): Promise<void> {
+  if (typeof Bun !== "undefined") {
+    await Bun.write(file, data);
+    return;
+  }
+  await fs.promises.writeFile(file, data, "utf-8");
+}
+
 async function writeFileIfChanged(file: string, data: string, skipExistingCheck = false): Promise<boolean> {
   if (skipExistingCheck) {
-    await fs.promises.writeFile(file, data, "utf-8");
+    await writeFileBytes(file, data);
     return true;
   }
 
@@ -53,42 +60,24 @@ async function writeFileIfChanged(file: string, data: string, skipExistingCheck 
     }
   }
 
-  await fs.promises.writeFile(file, data, "utf-8");
+  await writeFileBytes(file, data);
   return true;
-}
-
-async function writeFile(
-  { fileName, content }: GenerateFileData,
-  options?: WriteGenerateFileDataOptions,
-): Promise<string | undefined> {
-  const formattedContent = options?.formatGeneratedFile
-    ? await options.formatGeneratedFile({ fileName, content })
-    : content;
-
-  await fs.promises.mkdir(path.dirname(fileName), { recursive: true });
-  const written = await writeFileIfChanged(fileName, formattedContent, options?.skipExistingCheck);
-  return written ? fileName : undefined;
 }
 
 export async function writeGenerateFileData(
   filesData: GenerateFileData[],
   options?: WriteGenerateFileDataOptions,
 ): Promise<string[]> {
-  if (!options?.formatGeneratedFile) {
-    const directories = new Set(filesData.map(({ fileName }) => path.dirname(fileName)));
-    for (const directory of directories) {
-      fs.mkdirSync(directory, { recursive: true });
-    }
-    const results = await Promise.all(
-      filesData.map(async ({ fileName, content }) =>
-        (await writeFileIfChanged(fileName, content, options?.skipExistingCheck)) ? fileName : undefined,
-      ),
-    );
-    return results.filter((fileName): fileName is string => fileName !== undefined);
+  const directories = new Set(filesData.map(({ fileName }) => path.dirname(fileName)));
+  for (const directory of directories) {
+    fs.mkdirSync(directory, { recursive: true });
   }
 
-  // Formatters such as oxfmt work off-thread, so format and write every file concurrently.
-  const results = await Promise.all(filesData.map((file) => writeFile(file, options)));
+  const results = await Promise.all(
+    filesData.map(async ({ fileName, content }) =>
+      (await writeFileIfChanged(fileName, content, options?.skipExistingCheck)) ? fileName : undefined,
+    ),
+  );
   return results.filter((fileName): fileName is string => fileName !== undefined);
 }
 

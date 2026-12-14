@@ -1,41 +1,51 @@
+#[cfg_attr(not(feature = "napi-bindings"), allow(dead_code))]
 mod cache;
-mod config;
+pub mod config;
 mod endpoints;
+#[cfg(feature = "napi-bindings")]
 mod engine;
-mod files;
-mod json;
-mod openapi;
+pub mod files;
+pub mod ir;
+pub mod json;
+pub mod openapi;
 mod render;
 mod render_pool;
-mod resolver;
+pub mod resolver;
 mod zod;
 
 use crate::json::Value;
+#[cfg(feature = "napi-bindings")]
 use napi::Env;
+#[cfg(feature = "napi-bindings")]
 use napi::bindgen_prelude::*;
+#[cfg(feature = "napi-bindings")]
 use napi_derive::napi;
 
 // Use the system allocator: this addon can unload with its last Node worker and
 // later reload. An embedded allocator's thread-local state can outlive that load.
 
+#[cfg(feature = "napi-bindings")]
 #[napi(module_exports)]
 pub fn initialize_render_environment(env: Env) -> Result<()> {
     render_pool::register_environment(env)?;
     cache::register_environment(env)
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeParseResult {
     pub document_json: String,
     pub parse_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeAnalyzeResult {
     pub stats_json: String,
     pub elapsed_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeResolverResult {
     pub stats_json: String,
@@ -44,18 +54,21 @@ pub struct NativeResolverResult {
     pub elapsed_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeSchemasResult {
     pub schemas_json: String,
     pub elapsed_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeEndpointsResult {
     pub endpoints_json: String,
     pub elapsed_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeDataResult {
     pub cache_hit: bool,
@@ -63,6 +76,7 @@ pub struct NativeDataResult {
     pub elapsed_micros: i64,
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn parse_openapi(source: String, yaml: bool) -> Result<NativeParseResult> {
     let started = std::time::Instant::now();
@@ -77,6 +91,7 @@ pub fn parse_openapi(source: String, yaml: bool) -> Result<NativeParseResult> {
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn analyze_openapi(source: String, yaml: bool) -> Result<NativeAnalyzeResult> {
     let started = std::time::Instant::now();
@@ -92,6 +107,7 @@ pub fn analyze_openapi(source: String, yaml: bool) -> Result<NativeAnalyzeResult
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn analyze_generation(
     source: String,
@@ -124,6 +140,7 @@ pub fn analyze_generation(
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn compile_schemas(
     source: String,
@@ -148,6 +165,7 @@ pub fn compile_schemas(
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn compile_endpoints(
     source: String,
@@ -164,7 +182,8 @@ pub fn compile_endpoints(
     let endpoints = endpoints::EndpointExtractor::new(&document, &options, &resolver)
         .extract()
         .map_err(|error| Error::new(Status::GenericFailure, error))?;
-    let endpoints_json = serde_json::to_string(&endpoints)
+    let endpoint_values: Vec<Value> = endpoints.iter().map(ir::Endpoint::to_value).collect();
+    let endpoints_json = serde_json::to_string(&endpoint_values)
         .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?;
     Ok(NativeEndpointsResult {
         endpoints_json,
@@ -172,6 +191,7 @@ pub fn compile_endpoints(
     })
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn compile_data(
     env: Env,
@@ -184,9 +204,10 @@ pub fn compile_data(
     let process: Object = env.get_global()?.get_named_property("process")?;
     let environment: Object = process.get_named_property("env")?;
     let setting: Option<String> = environment.get("OPENAPI_CODEGEN_NATIVE_CACHE")?;
-    compile_data_impl(source, yaml, options_json, setting.as_deref() != Some("0"))
+    compile_data_impl(source, yaml, options_json, None, setting.as_deref() != Some("0"))
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi(object)]
 pub struct NativeFilesResult {
     /// False when the options need the TypeScript renderer; nothing else is set then.
@@ -202,6 +223,7 @@ pub struct NativeFilesResult {
 
 /// Compiles, renders and assembles the output files, and writes the changed ones unless the
 /// caller formats them first. Only file names, hashes and files left to format reach JavaScript.
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn generate_files(
     env: Env,
@@ -219,17 +241,39 @@ pub fn generate_files(
     let write: files::WriteOptions = serde_json::from_str(&write_json)
         .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
     let use_cache = write.use_cache && setting.as_deref() != Some("0");
-    let compiled = compile_data_impl(source, yaml, options_json, use_cache)?;
-    let after_compile = started.elapsed();
-    let generated = files::generate_files(compiled.data, &options, &write)
-        .map_err(|error| Error::new(Status::GenericFailure, error))?;
-    if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
-        eprintln!(
-            "native files compile={:.3}ms files={:.3}ms",
-            after_compile.as_secs_f64() * 1000.0,
-            (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
-        );
-    }
+    let generated = if !use_cache {
+        let compiled =
+            compile_direct(&source, yaml, &options).map_err(|error| Error::new(Status::GenericFailure, error))?;
+        let after_compile = started.elapsed();
+        let generated = match compiled {
+            Some(rendered) => Some(
+                files::generate_files_from_rendered(rendered, &options, &write)
+                    .map_err(|error| Error::new(Status::GenericFailure, error))?,
+            ),
+            None => None,
+        };
+        if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+            eprintln!(
+                "native files compile={:.3}ms files={:.3}ms",
+                after_compile.as_secs_f64() * 1000.0,
+                (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
+            );
+        }
+        generated
+    } else {
+        let compiled = compile_data_impl(source, yaml, options_json, Some(&options), true)?;
+        let after_compile = started.elapsed();
+        let generated = files::generate_files(compiled.data, &options, &write)
+            .map_err(|error| Error::new(Status::GenericFailure, error))?;
+        if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+            eprintln!(
+                "native files compile={:.3}ms files={:.3}ms",
+                after_compile.as_secs_f64() * 1000.0,
+                (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
+            );
+        }
+        generated
+    };
     let elapsed_micros = started.elapsed().as_micros() as i64;
     Ok(match generated {
         Some(generated) => NativeFilesResult {
@@ -255,10 +299,99 @@ pub fn generate_files(
     })
 }
 
+enum CompileOutcome {
+    Data(Value),
+    Rendered(files::RenderedOutput),
+}
+
+pub fn compile_and_write_files(
+    source: &str,
+    yaml: bool,
+    options: &config::GenerateOptions,
+    write: &files::WriteOptions,
+) -> std::result::Result<files::GeneratedFiles, String> {
+    let started = std::time::Instant::now();
+    let rendered = compile_direct(source, yaml, options)?
+        .ok_or_else(|| "Native compiler did not complete full render".to_string())?;
+    let after_compile = started.elapsed();
+    let generated = files::generate_files_from_rendered(rendered, options, write)?;
+    if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+        eprintln!(
+            "native files compile={:.3}ms files={:.3}ms",
+            after_compile.as_secs_f64() * 1000.0,
+            (started.elapsed() - after_compile).as_secs_f64() * 1000.0,
+        );
+    }
+    Ok(generated)
+}
+
+pub fn check_document(
+    source: &str,
+    yaml: bool,
+    options: &config::GenerateOptions,
+) -> std::result::Result<Vec<String>, String> {
+    let document = openapi::parse_document(source, yaml).map_err(|error| error.to_string())?;
+    let resolver = resolver::Resolver::new(&document, options)?;
+    let mut tags = indexmap::IndexSet::new();
+    if !options.split_by_tags {
+        tags.insert(options.default_tag.clone());
+    } else {
+        for operation in &resolver.operations {
+            let tag = operation
+                .operation
+                .get("tags")
+                .and_then(Value::as_array)
+                .and_then(|t| t.first())
+                .and_then(Value::as_str)
+                .unwrap_or(&options.default_tag);
+            tags.insert(tag.to_string());
+        }
+        tags.insert(options.default_tag.clone());
+    }
+    let suffix = |kind: &'static str| -> &str {
+        options
+            .configs
+            .get(kind)
+            .map(|config| config.output_file_name_suffix.as_str())
+            .unwrap_or(kind)
+    };
+    let output_base = options.output.trim_end_matches('/');
+    let mut outputs = Vec::new();
+    for tag in &tags {
+        for kind in ["models", "endpoints", "queries"] {
+            let rel = files::tag_file_name(tag, suffix(kind));
+            if output_base.is_empty() {
+                outputs.push(rel);
+            } else {
+                outputs.push(format!("{output_base}/{rel}"));
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+fn compile_direct(
+    source: &str,
+    yaml: bool,
+    options: &config::GenerateOptions,
+) -> std::result::Result<Option<files::RenderedOutput>, String> {
+    match compile_core(source, yaml, options, true)? {
+        CompileOutcome::Rendered(rendered) => Ok(Some(rendered)),
+        CompileOutcome::Data(data) => {
+            if data.get("renderedComplete") == Some(&Value::Bool(true)) {
+                unreachable!();
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(feature = "napi-bindings")]
 fn compile_data_impl(
     source: String,
     yaml: bool,
     options_json: String,
+    parsed_options: Option<&config::GenerateOptions>,
     cache_enabled: bool,
 ) -> Result<NativeDataResult> {
     let started = std::time::Instant::now();
@@ -274,17 +407,40 @@ fn compile_data_impl(
             elapsed_micros: started.elapsed().as_micros() as i64,
         });
     }
-    let document = openapi::parse_document(&source, yaml)
-        .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
-    let options: config::GenerateOptions = serde_json::from_str(&options_json)
-        .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?;
-    let resolver = resolver::Resolver::new(&document, &options)
-        .map_err(|error| Error::new(Status::InvalidArg, error))?;
+    let owned_options: Option<config::GenerateOptions> = match parsed_options {
+        Some(_) => None,
+        None => Some(
+            serde_json::from_str(&options_json)
+                .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?,
+        ),
+    };
+    let options = parsed_options.unwrap_or_else(|| owned_options.as_ref().unwrap());
+    let CompileOutcome::Data(data) = compile_core(&source, yaml, options, false)
+        .map_err(|error| Error::new(Status::GenericFailure, error))?
+    else {
+        unreachable!();
+    };
+    let elapsed_micros = started.elapsed().as_micros() as i64;
+    cache::insert(cache_epoch, source, yaml, options_json, &data);
+    Ok(NativeDataResult {
+        cache_hit: false,
+        data,
+        elapsed_micros,
+    })
+}
+
+fn compile_core(
+    source: &str,
+    yaml: bool,
+    options: &config::GenerateOptions,
+    skip_data_if_complete: bool,
+) -> std::result::Result<CompileOutcome, String> {
+    let started = std::time::Instant::now();
+    let document = openapi::parse_document(source, yaml).map_err(|error| error.to_string())?;
+    let resolver = resolver::Resolver::new(&document, options)?;
     let after_resolver = started.elapsed();
-    let extractor = endpoints::EndpointExtractor::new(&document, &options, &resolver);
-    let mut endpoints = extractor
-        .extract()
-        .map_err(|error| Error::new(Status::GenericFailure, error))?;
+    let extractor = endpoints::EndpointExtractor::new(&document, options, &resolver);
+    let mut endpoints = extractor.extract()?;
     let after_endpoints = started.elapsed();
     let (generated, compiler) = extractor.into_generated_data();
     let mut schema_owners = crate::json::Map::new();
@@ -297,15 +453,15 @@ fn compile_data_impl(
             let reference = format!("#/components/schemas/{name}");
             let zod_name = zod::schema_name(name, &options.schema_suffix);
             schema_owners.insert(
-                zod_name.clone(),
-                Value::String(compiler.schema_owner(&reference)),
+                zod_name.clone().into(),
+                Value::from(compiler.schema_owner(&reference)),
             );
-            schema_refs.insert(zod_name, Value::String(reference));
+            schema_refs.insert(zod_name.into(), Value::from(reference));
         }
     }
     let extracted_tags = compiler.extracted_schema_tags();
     for (name, tag) in &extracted_tags {
-        schema_owners.insert(name.clone(), Value::String(tag.clone()));
+        schema_owners.insert(name.as_str().into(), Value::from(tag.as_str()));
     }
     for (name, tags) in generated.tags {
         // The TypeScript resolver looks extracted enums up by name before anything else, so an
@@ -320,7 +476,7 @@ fn compile_data_impl(
         } else {
             options.default_tag.clone()
         };
-        schema_owners.insert(name, Value::String(tag));
+        schema_owners.insert(name.into(), Value::from(tag));
     }
     let circular_schemas = compiler.circular_schema_names();
     let mut generated_objects = compiler.extracted_schema_objects();
@@ -345,9 +501,7 @@ fn compile_data_impl(
         &options.base_url
     };
     let extracted_schemas = compiler.extracted_schema_codes();
-    let components = compiler
-        .compile_components_with_tags(&generated.first_tags)
-        .map_err(|error| Error::new(Status::GenericFailure, error))?;
+    let components = compiler.compile_components_with_tags(&generated.first_tags)?;
     let after_components = started.elapsed();
     let schemas = order_compiled_schemas(components, generated.schemas, &topology_order);
     let mut ordered_schemas = extracted_schemas;
@@ -362,7 +516,7 @@ fn compile_data_impl(
             reference.rsplit('/').next().unwrap_or_default(),
             &options.schema_suffix,
         );
-        if ordered_schemas.contains_key(&name) {
+        if ordered_schemas.contains_key(name.as_str()) {
             usage_tags
                 .entry(name)
                 .or_default()
@@ -370,36 +524,18 @@ fn compile_data_impl(
         }
     }
     for endpoint in &endpoints {
-        let tag = endpoint
-            .get("tags")
-            .and_then(Value::as_array)
-            .and_then(|tags| tags.first())
-            .and_then(Value::as_str)
-            .unwrap_or(&options.default_tag);
+        let tag = endpoint.first_tag().unwrap_or(&options.default_tag);
         let mut direct = Vec::new();
-        if let Some(name) = endpoint.get("response").and_then(Value::as_str) {
-            direct.push(name);
-        }
-        direct.extend(
-            endpoint
-                .get("errors")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|error| error.get("zodSchema").and_then(Value::as_str)),
-        );
-        direct.extend(
-            endpoint
-                .get("parameters")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .flat_map(|parameter| {
-                    ["zodSchema", "parameterSortingEnumSchemaName"]
-                        .into_iter()
-                        .filter_map(|key| parameter.get(key).and_then(Value::as_str))
-                }),
-        );
+        direct.push(endpoint.response.as_str());
+        direct.extend(endpoint.errors.iter().map(|error| error.zod_schema.as_str()));
+        direct.extend(endpoint.parameters.iter().flat_map(|parameter| {
+            [
+                Some(parameter.zod_schema.as_str()),
+                parameter.sorting_enum_schema_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+        }));
         for name in direct {
             // Drop a use-site validation chain (`ExampleSchema.min(3)`) from referenced schemas.
             let name = render::base_schema_name(name);
@@ -436,11 +572,18 @@ fn compile_data_impl(
         } else {
             options.default_tag.clone()
         };
-        schema_owners.insert(name.clone(), Value::String(owner));
+        schema_owners.insert(name.as_str().into(), Value::from(owner));
+    }
+    if !options.split_by_tags {
+        for owner in schema_owners.values_mut() {
+            *owner = Value::from(options.default_tag.as_str());
+        }
     }
     let render_started = std::time::Instant::now();
-    let parameter_types = render::resolve_parameter_types(&mut endpoints, &document);
+    render::resolve_parameter_types(&mut endpoints, &document);
+    render::annotate_cursor_pagination(&mut endpoints, &document, options);
     let render_endpoints = &endpoints;
+    let model_owners = render::ModelOwners::new(&schema_owners, options);
     let (rendered_models, rendered_endpoints, rendered_queries, rendered_acl, rendered_shared) =
         render_pool::install(|| {
             let (models, (endpoints, (queries, (acl, shared)))) = rayon::join(
@@ -466,6 +609,7 @@ fn compile_data_impl(
                                 render_endpoints,
                                 &ordered_schemas,
                                 &schema_owners,
+                                &model_owners,
                                 &options,
                             )
                         },
@@ -475,7 +619,9 @@ fn compile_data_impl(
                                     render::render_queries(
                                         render_endpoints,
                                         &document,
+                                        &ordered_schemas,
                                         &schema_owners,
+                                        &model_owners,
                                         &options,
                                     )
                                 },
@@ -488,7 +634,13 @@ fn compile_data_impl(
                                                 &options,
                                             )
                                         },
-                                        || render::render_shared(render_endpoints, &options),
+                                        || {
+                                            render::render_shared(
+                                                render_endpoints,
+                                                &schema_owners,
+                                                &options,
+                                            )
+                                        },
                                     )
                                 },
                             )
@@ -497,54 +649,87 @@ fn compile_data_impl(
                 },
             );
             (models, endpoints, queries, acl, shared)
-        })
-        .map_err(|error| Error::new(Status::GenericFailure, error))?;
-    render::restore_parameter_types(&mut endpoints, parameter_types);
-    let render_elapsed = render_started.elapsed();
-    let after_render = started.elapsed();
+        })?;
     let acl_tag_count = endpoints
         .iter()
-        .filter(|endpoint| {
-            endpoint
-                .get("acl")
-                .and_then(Value::as_array)
-                .is_some_and(|acl| !acl.is_empty())
-        })
-        .filter_map(|endpoint| {
-            endpoint
-                .get("tags")
-                .and_then(Value::as_array)
-                .and_then(|tags| tags.first())
-                .and_then(Value::as_str)
-        })
+        .filter(|endpoint| !endpoint.acl.is_empty())
+        .map(|endpoint| render::endpoint_tag(endpoint, options))
         .collect::<std::collections::HashSet<_>>()
         .len();
-    let rendered_complete = options.native_compact
-        && options.split_by_tags
-        && !options.inline_endpoints
-        && options.workspace_context.is_empty()
+    let rendered_complete = (skip_data_if_complete || options.native_compact)
         && (!options.acl
             || (rendered_acl.len() == acl_tag_count && rendered_shared.contains_key("appAcl")));
-    let mut rendered_tags = indexmap::IndexSet::new();
-    for endpoint in &endpoints {
-        let tag = endpoint
-            .get("tags")
-            .and_then(Value::as_array)
-            .and_then(|tags| tags.first())
-            .and_then(Value::as_str)
-            .unwrap_or(&options.default_tag);
-        rendered_tags.insert(tag.to_string());
+    let render_elapsed = render_started.elapsed();
+    let after_render = started.elapsed();
+    let rendered_tags = if !options.split_by_tags {
+        vec![options.default_tag.clone()]
+    } else {
+        let mut rendered_tags = indexmap::IndexSet::new();
+        for endpoint in &endpoints {
+            let tag = render::endpoint_tag(endpoint, options);
+            rendered_tags.insert(tag.to_string());
+        }
+        rendered_tags.insert(options.default_tag.clone());
+        rendered_tags.into_iter().collect::<Vec<_>>()
+    };
+    if skip_data_if_complete && rendered_complete {
+        let base_url = base_url.to_owned();
+        drop(endpoints);
+        drop(compiler);
+        drop(resolver);
+        render_pool::release_in_background((
+            document,
+            ordered_schemas,
+            schema_owners,
+            usage_tags,
+            schema_refs,
+            circular_schemas,
+            topology_order,
+            generated_objects,
+            generated_dependencies,
+        ));
+        if std::env::var_os("OPENAPI_NATIVE_PROFILE").is_some() {
+            let finished = started.elapsed();
+            eprintln!(
+                "native profile resolver={:.3}ms endpoints={:.3}ms components={:.3}ms finalize={:.3}ms total={:.3}ms",
+                after_resolver.as_secs_f64() * 1000.0,
+                (after_endpoints - after_resolver).as_secs_f64() * 1000.0,
+                (after_components - after_endpoints).as_secs_f64() * 1000.0,
+                (finished - after_components).as_secs_f64() * 1000.0,
+                finished.as_secs_f64() * 1000.0,
+            );
+            eprintln!(
+                "native render parallel={:.3}ms assemble+json={:.3}ms",
+                render_elapsed.as_secs_f64() * 1000.0,
+                (finished - after_render).as_secs_f64() * 1000.0,
+            );
+        }
+        return Ok(CompileOutcome::Rendered(files::RenderedOutput {
+            models: rendered_models,
+            endpoints: rendered_endpoints,
+            queries: rendered_queries,
+            acl: rendered_acl,
+            shared: rendered_shared,
+            tags: rendered_tags,
+            base_url,
+        }));
     }
-    rendered_tags.insert(options.default_tag.clone());
-    let rendered_tags = rendered_tags.into_iter().collect::<Vec<_>>();
     let compact = || Value::Object(crate::json::Map::new());
     let mut data = crate::json::Map::new();
+    let mut usage_tags = usage_tags;
+    let mut ordered_schemas = ordered_schemas;
+    let mut schema_owners = schema_owners;
+    let mut schema_refs = schema_refs;
+    let mut circular_schemas = circular_schemas;
+    let mut topology_order = topology_order;
+    let mut generated_objects = generated_objects;
+    let mut generated_dependencies = generated_dependencies;
     data.insert(
         "endpoints".into(),
         if rendered_complete {
             Value::Array(Vec::new())
         } else {
-            Value::Array(std::mem::take(&mut endpoints))
+            Value::Array(endpoints.iter().map(ir::Endpoint::to_value).collect())
         },
     );
     data.insert(
@@ -552,7 +737,7 @@ fn compile_data_impl(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(ordered_schemas)
+            Value::Object(std::mem::take(&mut ordered_schemas))
         },
     );
     data.insert(
@@ -560,7 +745,7 @@ fn compile_data_impl(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(schema_owners)
+            Value::Object(std::mem::take(&mut schema_owners))
         },
     );
     data.insert(
@@ -568,7 +753,7 @@ fn compile_data_impl(
         if rendered_complete {
             compact()
         } else {
-            crate::json::to_value(usage_tags).unwrap()
+            crate::json::to_value(std::mem::take(&mut usage_tags)).unwrap()
         },
     );
     data.insert(
@@ -576,7 +761,7 @@ fn compile_data_impl(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(schema_refs)
+            Value::Object(std::mem::take(&mut schema_refs))
         },
     );
     data.insert(
@@ -584,7 +769,7 @@ fn compile_data_impl(
         if rendered_complete {
             Value::Array(Vec::new())
         } else {
-            crate::json::to_value(circular_schemas).unwrap()
+            crate::json::to_value(std::mem::take(&mut circular_schemas)).unwrap()
         },
     );
     data.insert(
@@ -592,16 +777,16 @@ fn compile_data_impl(
         if rendered_complete {
             Value::Array(Vec::new())
         } else {
-            crate::json::to_value(topology_order).unwrap()
+            crate::json::to_value(std::mem::take(&mut topology_order)).unwrap()
         },
     );
-    data.insert("baseUrl".into(), Value::String(base_url.to_owned()));
+    data.insert("baseUrl".into(), Value::from(base_url));
     data.insert(
         "generatedObjects".into(),
         if rendered_complete {
             compact()
         } else {
-            Value::Object(generated_objects)
+            Value::Object(std::mem::take(&mut generated_objects))
         },
     );
     data.insert(
@@ -609,7 +794,7 @@ fn compile_data_impl(
         if rendered_complete {
             compact()
         } else {
-            Value::Object(generated_dependencies)
+            Value::Object(std::mem::take(&mut generated_dependencies))
         },
     );
     data.insert(
@@ -634,11 +819,22 @@ fn compile_data_impl(
         crate::json::to_value(rendered_tags).unwrap(),
     );
     // Borrowers of `document` must go before it can move to the release thread.
+    drop(endpoints);
     drop(compiler);
     drop(resolver);
     let document = if rendered_complete {
-        // Freeing the parsed document is a sizeable share of a compile.
-        render_pool::release_in_background((document, endpoints));
+        // Freeing the parsed document and intermediate maps is a sizeable share of a compile.
+        render_pool::release_in_background((
+            document,
+            ordered_schemas,
+            schema_owners,
+            usage_tags,
+            schema_refs,
+            circular_schemas,
+            topology_order,
+            generated_objects,
+            generated_dependencies,
+        ));
         Value::Null
     } else {
         document
@@ -661,21 +857,16 @@ fn compile_data_impl(
             (finished - after_render).as_secs_f64() * 1000.0,
         );
     }
-    cache::insert(cache_epoch, source, yaml, options_json, &data);
-    Ok(NativeDataResult {
-        cache_hit: false,
-        data,
-        elapsed_micros: started.elapsed().as_micros() as i64,
-    })
+    Ok(CompileOutcome::Data(data))
 }
 
 // Preserve component/generated/enum precedence and stable leftover order without
 // shifting the remaining insertion-ordered map for each topology entry.
 fn order_compiled_schemas(
-    components: crate::json::Map<String, Value>,
-    generated: crate::json::Map<String, Value>,
+    components: crate::json::Map,
+    generated: crate::json::Map,
     topology_order: &[String],
-) -> crate::json::Map<String, Value> {
+) -> crate::json::Map {
     let mut root_enums = Vec::new();
     let mut remaining = crate::json::Map::new();
     for (name, code) in components {
@@ -690,9 +881,9 @@ fn order_compiled_schemas(
     let mut ordered = crate::json::Map::new();
     for name in topology_order {
         // Distinct component references can normalize to the same schema name.
-        if !ordered.contains_key(name) {
-            if let Some(code) = remaining.get_mut(name) {
-                ordered.insert(name.clone(), std::mem::take(code));
+        if !ordered.contains_key(name.as_str()) {
+            if let Some(code) = remaining.get_mut(name.as_str()) {
+                ordered.insert(name.as_str().into(), std::mem::take(code));
             }
         }
     }
@@ -707,11 +898,14 @@ fn order_compiled_schemas(
 // Build the rendered-schema graph once, then revisit only schemas whose usage changed.
 // Token recognition deliberately matches the existing ownership propagation semantics.
 fn propagate_schema_usage_tags(
-    schemas: &crate::json::Map<String, Value>,
+    schemas: &crate::json::Map,
     usage_tags: &mut rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<String>>,
 ) {
     use rustc_hash::FxHashMap;
-    let names: Vec<&str> = schemas.keys().map(String::as_str).collect();
+    let names: Vec<&str> = schemas
+        .keys()
+        .map(crate::json::CompactString::as_str)
+        .collect();
     let ids: FxHashMap<&str, usize> = names
         .iter()
         .enumerate()
@@ -865,7 +1059,10 @@ mod usage_tests {
         assert_eq!(topology[0], topology[2]);
         let ordered = order_compiled_schemas(components, generated, &topology);
         assert_eq!(
-            ordered.keys().map(String::as_str).collect::<Vec<_>>(),
+            ordered
+                .keys()
+                .map(crate::json::CompactString::as_str)
+                .collect::<Vec<_>>(),
             [
                 "ThingItemSchema",
                 "UnusedSchema",
@@ -916,11 +1113,13 @@ mod usage_tests {
     }
 }
 
+#[cfg(feature = "napi-bindings")]
 #[napi]
 pub fn native_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+#[cfg(feature = "napi-bindings")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn openapi_codegen_compile_data(
     source_ptr: *const u8,
@@ -941,7 +1140,8 @@ pub unsafe extern "C" fn openapi_codegen_compile_data(
     let Ok(options) = std::str::from_utf8(options) else {
         return std::ptr::null_mut();
     };
-    let Ok(result) = compile_data_impl(source.to_string(), yaml != 0, options.to_string(), false)
+    let Ok(result) =
+        compile_data_impl(source.to_string(), yaml != 0, options.to_string(), None, false)
     else {
         return std::ptr::null_mut();
     };
@@ -954,6 +1154,7 @@ pub unsafe extern "C" fn openapi_codegen_compile_data(
     pointer
 }
 
+#[cfg(feature = "napi-bindings")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn openapi_codegen_free(pointer: *mut u8, length: usize) {
     if !pointer.is_null() && length > 0 {

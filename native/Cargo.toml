@@ -5,7 +5,15 @@ edition = "2024"
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "openapi-codegen"
+path = "src/bin/openapi-codegen.rs"
+
+[features]
+default = []
+napi-bindings = ["dep:napi", "dep:napi-derive"]
 
 [profile.release]
 codegen-units = 1
@@ -19,8 +27,8 @@ strip = false
 opt-level = 2
 
 [dependencies]
-napi = { version = "3", default-features = false, features = ["napi8", "serde-json"] }
-napi-derive = "3"
+napi = { version = "3", default-features = false, features = ["napi8", "serde-json"], optional = true }
+napi-derive = { version = "3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
@@ -29,6 +37,7 @@ indexmap = { version = "2", features = ["serde"] }
 rustc-hash = "2"
 rayon = "1.12"
 memchr = "2"
+compact_str = { version = "0.10", features = ["serde"] }
 
 [build-dependencies]
 napi-build = "2"

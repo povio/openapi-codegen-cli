@@ -16,27 +16,22 @@ const document = (paths: string[]) => ({
   ),
 });
 
-describe.each(["js", "native"])("incremental generation (%s)", (renderer) => {
+describe("incremental generation", () => {
   let directory: string;
   let input: string;
   let output: string;
-  let previousNative: string | undefined;
 
   beforeEach(async () => {
     directory = await mkdtemp(path.join(os.tmpdir(), "codegen-incremental-"));
     input = path.join(directory, "schema.json");
     output = path.join(directory, "output");
-    previousNative = process.env.OPENAPI_CODEGEN_NATIVE;
-    process.env.OPENAPI_CODEGEN_NATIVE = renderer === "native" ? "1" : "0";
   });
 
   afterEach(async () => {
-    if (previousNative === undefined) delete process.env.OPENAPI_CODEGEN_NATIVE;
-    else process.env.OPENAPI_CODEGEN_NATIVE = previousNative;
     await rm(directory, { recursive: true, force: true });
   });
 
-  const generate = (incremental = true) =>
+  const generate = (incremental = true, onAfterWrite?: (writtenPaths: string[]) => void | Promise<void>) =>
     runGenerate({
       fileConfig: {
         input,
@@ -47,6 +42,7 @@ describe.each(["js", "native"])("incremental generation (%s)", (renderer) => {
         mutationEffects: false,
         restClientImportPath: "@test/rest",
       },
+      onAfterWrite,
     });
   const records = () => path.join(output, "records/records.api.ts");
   const orders = () => path.join(output, "orders/orders.api.ts");
@@ -96,5 +92,22 @@ describe.each(["js", "native"])("incremental generation (%s)", (renderer) => {
 
     expect((await generate(false)).skipped).toBe(false);
     expect(await readFile(records(), "utf8")).toBe(generated);
+  });
+
+  test("invokes onAfterWrite once with all written paths and skips when unchanged", async () => {
+    await writeFile(input, JSON.stringify(document(["records"])));
+    const calls: string[][] = [];
+    const onAfterWrite = (writtenPaths: string[]) => {
+      calls.push(writtenPaths);
+    };
+
+    await generate(true, onAfterWrite);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].length).toBeGreaterThan(0);
+    expect(calls[0].some((filePath) => filePath.endsWith("records/records.api.ts"))).toBe(true);
+
+    const second = await generate(true, onAfterWrite);
+    expect(second.skipped).toBe(true);
+    expect(calls).toHaveLength(1);
   });
 });

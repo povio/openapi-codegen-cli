@@ -33,11 +33,15 @@ type NativeResult<T, IsRawRes extends boolean> = IsRawRes extends true ? NativeR
 export class NativeRestClient implements RestTransport {
   private readonly interceptors: RestTransportInterceptor[];
   private readonly errorHandler?: ErrorRethrower;
+  private readonly captureRequestStack: boolean;
+  private readonly validateResponse: boolean;
 
   constructor({
     config,
     interceptors = [],
     errorHandler,
+    captureRequestStack,
+    validateResponse = true,
   }: {
     config?: {
       baseURL?: string;
@@ -47,6 +51,8 @@ export class NativeRestClient implements RestTransport {
     };
     interceptors?: RestTransportInterceptor[];
     errorHandler?: ErrorRethrower;
+    captureRequestStack?: boolean;
+    validateResponse?: boolean;
   } = {}) {
     this.baseURL = config?.baseURL ?? "";
     this.headers = config?.headers;
@@ -54,6 +60,9 @@ export class NativeRestClient implements RestTransport {
     this.fetch = config?.fetch ?? globalThis.fetch.bind(globalThis);
     this.interceptors = [...interceptors];
     this.errorHandler = errorHandler;
+    const nodeEnv = (globalThis as { process?: { env?: { NODE_ENV?: string } } }).process?.env?.NODE_ENV;
+    this.captureRequestStack = captureRequestStack ?? nodeEnv !== "production";
+    this.validateResponse = validateResponse;
   }
 
   private readonly baseURL: string;
@@ -138,7 +147,7 @@ export class NativeRestClient implements RestTransport {
     data?: unknown,
     config: NativeRequestConfig<R> = {},
   ): Promise<NativeResult<T, R>> {
-    const errorStack = new Error().stack;
+    const errorStack = this.captureRequestStack ? new Error().stack : undefined;
     try {
       const headers = new Headers(this.headers);
       toHeaders(config.headers).forEach((value, key) => headers.set(key, value));
@@ -159,15 +168,22 @@ export class NativeRestClient implements RestTransport {
         credentials: config.credentials ?? this.credentials,
       };
       const response = await this.execute(request, config);
-      const parseResult = info.resSchema.safeParse(response.data);
+      const shouldValidate = config.validateResponse ?? this.validateResponse;
       let dataResult: T;
-      if (parseResult.success) dataResult = parseResult.data;
-      else if (config.allowInvalidResponseData && method === "GET") {
-        parseResult.error.name = "BE Response schema mismatch - ZodError";
-        parseResult.error.stack = [parseResult.error.stack, ...(errorStack?.split("\n").slice(2) ?? [])].join("\n");
-        console.error(parseResult.error);
+      if (!shouldValidate) {
         dataResult = response.data as T;
-      } else throw parseResult.error;
+      } else {
+        const parseResult = info.resSchema.safeParse(response.data);
+        if (parseResult.success) dataResult = parseResult.data;
+        else if (config.allowInvalidResponseData && method === "GET") {
+          parseResult.error.name = "BE Response schema mismatch - ZodError";
+          if (errorStack) {
+            parseResult.error.stack = [parseResult.error.stack, ...errorStack.split("\n").slice(2)].join("\n");
+          }
+          console.error(parseResult.error);
+          dataResult = response.data as T;
+        } else throw parseResult.error;
+      }
       return (config.rawResponse ? { ...response, data: dataResult } : dataResult) as NativeResult<T, R>;
     } catch (error) {
       if (error instanceof z.ZodError) error.name = "BE Response schema mismatch - ZodError";
